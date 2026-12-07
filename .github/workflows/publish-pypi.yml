@@ -53,12 +53,12 @@ jobs:
           # macOS: both arches build on the arm64 runner. Only the native
           # aarch64 wheel can be executed here, so x86_64 goes untested.
           - target: aarch64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             manylinux: auto
             python: "3.10"
             smoke: true
           - target: x86_64-apple-darwin
-            runner: macos-14
+            runner: macos-15
             manylinux: auto
             python: "3.10"
           # Linux glibc: native runner per arch, so both get smoke-tested.
