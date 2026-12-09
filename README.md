@@ -7,6 +7,8 @@
 ![Lean 4](https://img.shields.io/badge/Lean_4-black?logo=lean&logoColor=white)
 ![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)
 [![arXiv](https://img.shields.io/badge/arXiv-2605.13929-b31b1b.svg)](https://arxiv.org/abs/2605.13929)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.11797-b31b1b.svg)](https://arxiv.org/abs/2612.11797)
+[![arXiv](https://img.shields.io/badge/arXiv-2612.08014-b31b1b.svg)](https://arxiv.org/abs/2612.08014)
 
 [**Installation**](#installation) · [**Using tzap**](#running-tzap) &nbsp;**|**&nbsp;  [Qiskit integration](https://github.com/qqq-wisc/tzap/blob/main/docs/qiskit.md) · [PennyLane integration](https://github.com/qqq-wisc/tzap/blob/main/docs/pennylane.md)
 
@@ -14,7 +16,7 @@ A super fast, Rust-based optimizer for large Clifford+T/Rz circuits, with
 optional conversion to optimized Pauli-based computation (PBC) circuits.
 - tzap is state-of-the-art in *speed*, *scalability*, and *gate-count reduction*.
 - tzap **minimizes T-count** with a new linear-time phase folding algorithm, based on [this paper](https://arxiv.org/abs/2605.13929).
-- tzap implements a new and fast **superoptimization** pass, based on [this paper](https://ia.cr/2026/2115).
+- tzap implements a new and fast **superoptimization** pass, based on [this paper](https://arxiv.org/abs/2612.08014).
 - A **formally verified** Lean port of tzap is available in [`lean`](lean/).
 
 tzap is **multiple orders of magnitude** faster than other optimizers&mdash;and **linearly** **scales** to **millions** of gates!
@@ -163,11 +165,13 @@ If you use tzap in your research, please cite the following papers:
 ```
 
 ```bibtex
-@misc{cryptoeprint:2026/2115,
-      author = {Aws Albarghouthi},
-      title = {Fast Quantum-Circuit Superoptimization},
-      howpublished = {Cryptology {ePrint} Archive, Paper 2026/2115},
-      year = {2026},
-      url = {https://eprint.iacr.org/2026/2115}
+@misc{albarghouthi2026superopt,
+      title={Fast Quantum-Circuit Superoptimization}, 
+      author={Aws Albarghouthi},
+      year={2026},
+      eprint={2612.08014},
+      archivePrefix={arXiv},
+      primaryClass={cs.PL},
+      url={https://arxiv.org/abs/2612.08014}, 
 }
 ```
