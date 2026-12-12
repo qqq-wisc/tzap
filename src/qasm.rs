@@ -232,7 +232,12 @@ pub fn serialize(circuit: &Circuit) -> String {
     writeln!(s, "OPENQASM 2.0;").unwrap();
     writeln!(s, "include \"qelib1.inc\";").unwrap();
     // qelib1.inc does not declare ccz; define it so the output is standalone.
-    if circuit.has_ccz() {
+    if circuit.has_ccz()
+        || circuit
+            .gates()
+            .iter()
+            .any(|g| matches!(g,Gate::Custom(c) if c.expand().any(|t|matches!(t,Gate::ccz {..}))))
+    {
         writeln!(s, "{CCZ_DEFINITION}").unwrap();
     }
     writeln!(s, "qreg q[{}];", circuit.num_qubits).unwrap();
@@ -273,7 +278,18 @@ pub(crate) fn serialize_numeric(circuit: &Circuit) -> String {
 /// metrics and gate sets computed through this function describe the emitted
 /// program rather than tzap's native gate list.
 pub fn for_each_emitted(gate: &Gate, mut f: impl FnMut(&Gate)) {
+    // Custom bodies are flat. Use a dynamic callback for the recursive
+    // serializer so the generic callback type does not grow with depth.
+    for_each_emitted_inner(gate, &mut f)
+}
+
+fn for_each_emitted_inner(gate: &Gate, f: &mut dyn FnMut(&Gate)) {
     match gate {
+        Gate::Custom(c) => {
+            for g in c.expand() {
+                for_each_emitted_inner(&g, f)
+            }
+        }
         Gate::sx(q) => {
             for term in [Gate::h(*q), Gate::s(*q), Gate::h(*q)] {
                 f(&term);
@@ -357,7 +373,12 @@ fn write_gate(s: &mut String, gate: &Gate) {
 fn write_statement(s: &mut String, gate: &Gate) {
     use std::fmt::Write;
     match gate {
-        Gate::sx(_) | Gate::swap(..) | Gate::crx { .. } | Gate::cry { .. } | Gate::cswap { .. } => {
+        Gate::Custom(_)
+        | Gate::sx(_)
+        | Gate::swap(..)
+        | Gate::crx { .. }
+        | Gate::cry { .. }
+        | Gate::cswap { .. } => {
             unreachable!("for_each_emitted expands {}", gate.kind().name())
         }
         Gate::rz(theta, _) | Gate::rx(theta, _) | Gate::ry(theta, _) | Gate::p(theta, _) => {

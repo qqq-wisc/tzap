@@ -1,8 +1,11 @@
 //! Source-preserving OpenQASM 3.1 and 3.0 frontend.
 //!
 //! Each circuit is a contiguous run of resolved gates inside one basic
-//! block. The source between runs is immutable. There is deliberately no
-//! conversion of a dynamic program into one flat circuit.
+//! block. Includes and internal gate conflicts are resolved separately. No
+//! dynamic program is converted into one flat circuit.
+mod custom;
+mod imports;
+pub use imports::resolve_includes;
 mod lower;
 mod syntax;
 mod value;
@@ -18,6 +21,8 @@ use std::{fmt::Write, ops::Range};
 use syntax::{Kind, qasm};
 
 struct Region {
+    force: bool,
+    angle_widths: std::collections::HashMap<String, u32>,
     circuit: Circuit,
     names: Vec<String>,
     spans: Vec<Range<usize>>,
@@ -39,6 +44,9 @@ pub struct Program<'a> {
     v31: bool,
     observes_duration: bool,
     budget: usize,
+    inline: bool,
+    warnings: Vec<String>,
+    overrides: Vec<(Range<usize>, String)>,
 }
 
 /// Output text and static metrics. Each executable region is counted once,
@@ -63,6 +71,12 @@ pub fn is_qasm3(source: &str) -> bool {
 
 /// Parse a program. An absent version selects 3.1. A bare major version means 3.0.
 pub fn parse(source: &str) -> Result<Program<'_>, String> {
+    parse_with_options(source, false)
+}
+
+/// Parse a resolved program. Request expansion of supported gate calls
+/// before forming the circuits used by all optimization passes.
+pub fn parse_with_options(source: &str, inline_custom_gates: bool) -> Result<Program<'_>, String> {
     let v31 = match qasm::version(source, true) {
         Ok("3" | "3.0") => false,
         Ok("3.1") | Err(_) => true,
@@ -89,6 +103,9 @@ pub fn parse(source: &str) -> Result<Program<'_>, String> {
         observes_duration: (source.contains("durationof") || source.contains("box"))
             && qasm::observes_duration(source, v31).is_ok(),
         budget: crate::qasm::ParseLimits::default().expanded_gates,
+        inline: inline_custom_gates,
+        warnings: vec![],
+        overrides: vec![],
     };
     // A defcal can change the meaning of an otherwise standard invocation.
     let mut scope = wires::Scope::default();
@@ -102,6 +119,34 @@ pub fn parse(source: &str) -> Result<Program<'_>, String> {
 }
 
 impl Program<'_> {
+    /// Diagnostics for definitions that would override internal gates.
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+    fn override_definition(
+        &mut self,
+        stmt: &syntax::Statement<'_>,
+        name: &str,
+        scope: &mut wires::Scope<'_>,
+    ) {
+        let line = 1 + self.source[..stmt.span.start].matches('\n').count();
+        self.warnings.push(format!(
+            "line {line}: ignoring redefinition of '{name}', using the internal gate"
+        ));
+        let mut replacement = String::new();
+        if !scope.standard && name != "U" {
+            replacement.push_str("include \"stdgates.inc\";");
+            scope.standard = true;
+        }
+        // These internal spellings are absent from stdgates.inc. Keep
+        // unrewritten calls (including in timed blocks) well defined.
+        match name {
+            "ccz" => replacement.push_str("gate ccz a,b,c { ctrl(2) @ z a,b,c; }"),
+            "cu1" => replacement.push_str("gate cu1(lambda) a,b { cp(lambda) a,b; }"),
+            _ => {}
+        }
+        self.overrides.push((stmt.span.clone(), replacement));
+    }
     pub fn source(&self) -> &str {
         self.source
     }
@@ -143,13 +188,22 @@ impl Program<'_> {
         let mut gate_set = self.fixed_set;
         let mut text = String::with_capacity(self.source.len());
         let mut cursor = 0;
+        let mut edits = self.overrides.iter().peekable();
+        let mut write_edits = |end: usize, text: &mut String, cursor: &mut usize| {
+            while let Some((span, replacement)) = edits.next_if(|(span, _)| span.end <= end) {
+                text.push_str(&self.source[*cursor..span.start]);
+                text.push_str(replacement);
+                *cursor = span.end;
+            }
+        };
         for r in &self.regions {
+            write_edits(r.spans[0].start, &mut text, &mut cursor);
             let (result, report) = optimize::optimize_with(&r.circuit, options, observer)?;
             accumulate(&mut input, &r.circuit);
             // Commit a rewrite only if every new statement can be expressed
             // with the names and numeric literals available in this scope.
             let checkpoint = text.len();
-            let result = if r.circuit.gates() == result.gates()
+            let result = if (!r.force && r.circuit.gates() == result.gates())
                 || r.replace(self.source, &mut cursor, &result, &mut text)
                     .is_some()
             {
@@ -162,6 +216,7 @@ impl Program<'_> {
             accumulate(&mut output, result);
             gate_set = gate_set.union(result.gate_set());
         }
+        write_edits(self.source.len(), &mut text, &mut cursor);
         text.push_str(&self.source[cursor..]);
         // A rewrite can remove the last 3.x marker from a headerless
         // program. Preserve the dialect on re-entry (notably 1/2 and ^).
@@ -281,9 +336,12 @@ impl Region {
     }
 
     fn emit(&self, gate: &Gate, out: &mut String) -> Option<()> {
+        let parameter = |a: &crate::angle::Angle| parameter(a, &self.angle_widths);
         let start = out.len();
-        if self.builtins_only {
-            out.push_str(&builtin(gate)?);
+        if let Gate::Custom(call) = gate {
+            out.push_str(call.name())
+        } else if self.builtins_only {
+            out.push_str(&builtin(gate, parameter)?);
         } else {
             // stdgates.inc has no ccz declaration.
             out.push_str(if gate.kind() == GateKind::Ccz {
@@ -310,8 +368,11 @@ impl Region {
 }
 
 // Render rational coefficients as floating-point expressions, so division
-// cannot truncate. Only affine combinations of pi reach the frontend.
-fn parameter(angle: &crate::angle::Angle) -> Option<String> {
+// cannot truncate. Check the width of each runtime term before combining it.
+fn parameter(
+    angle: &crate::angle::Angle,
+    widths: &std::collections::HashMap<String, u32>,
+) -> Option<String> {
     fn coefficient(r: crate::symbolic_angle::Rational) -> Option<String> {
         if let Some((n, d)) = r.as_small() {
             return Some(if d == 1 {
@@ -327,6 +388,42 @@ fn parameter(angle: &crate::angle::Angle) -> Option<String> {
             return None;
         }
         Some(format!("({}.0/{}.0)", r.numer(), r.denom()))
+    }
+    if angle.has_symbols() {
+        use crate::symbolic_angle::view::ExpressionRef;
+        return match angle.expression() {
+            ExpressionRef::Symbol(name) => Some(name.to_owned()),
+            ExpressionRef::Sum(terms) => {
+                let mut parts = Vec::new();
+                let single = terms.len() == 1;
+                let mut width = None;
+                for (k, atom) in terms {
+                    let ExpressionRef::Symbol(name) = atom.expression() else {
+                        return None;
+                    };
+                    let (n, 1) = k.as_small()? else { return None };
+                    // A sign change is exact for floats too. All other
+                    // combinations need compatible modular angle types.
+                    if !single || n.unsigned_abs() != 1 {
+                        let w = *widths.get(name)?;
+                        if w > 0 && w < 64 && n.unsigned_abs() >= 1u64 << w {
+                            return None;
+                        }
+                        if width.replace(w).is_some_and(|other| other != w) {
+                            return None;
+                        }
+                    }
+                    parts.push(match n {
+                        1 => name.to_owned(),
+                        -1 => format!("-{name}"),
+                        ..=-2 => format!("-({}*{name})", n.unsigned_abs()),
+                        _ => format!("{n}*{name}"),
+                    });
+                }
+                Some(parts.join("+").replace("+-", "-"))
+            }
+            _ => None,
+        };
     }
     let (p, q) = angle.affine_coefficients()?;
     let expr = if p.is_zero() {
@@ -347,7 +444,10 @@ fn parameter(angle: &crate::angle::Angle) -> Option<String> {
 // A valid program using only U and gphase need not import stdgates.inc.
 // Never introduce an undeclared library name or add a conflicting include.
 // These single-qubit identities hold up to the region's overall phase.
-fn builtin(gate: &Gate) -> Option<String> {
+fn builtin(
+    gate: &Gate,
+    parameter: impl Fn(&crate::angle::Angle) -> Option<String>,
+) -> Option<String> {
     Some(match gate {
         Gate::h(_) => "U(pi/2,0,pi)".into(),
         Gate::x(_) => "U(pi,0,pi)".into(),

@@ -159,8 +159,14 @@ if (flag) {
 Each pass operates on straight-line runs of resolved gates within one basic
 block. Control flow, classical computation, measurement destinations, resets,
 barriers, and timing constraints stay in place. Native gates such as `swap`,
-`sx`, `crx`, and `cswap` stay native. Runtime-dependent and custom calls
-can remain unchanged, including when requesting decomposition. The
+`sx`, `crx`, and `cswap` stay native. Both phase passes can fold symbolic
+rotations. SuperOpt can use small exact custom gates such as `rccx`.
+
+The CLI resolves trusted includes relative to the input. Add directories with
+`-I ./gates`. Use `--inline-custom-gates` to expand eligible calls before the
+passes run. Python accepts `include_paths=["./gates"]` and
+`inline_custom_gates=True`. A conflicting gate definition produces a warning
+and the internal definition takes precedence. The
 [program API](docs/API.md#openqasm-3-programs) describes the optimization
 boundaries, numerical assumptions, and static metrics. The
 [OpenQASM 3.1 guide](docs/openqasm3.md) traces a measurement and its branches

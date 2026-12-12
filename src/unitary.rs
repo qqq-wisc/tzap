@@ -274,6 +274,7 @@ fn angle_phase(angle: &crate::angle::Angle, half: bool) -> C {
             };
         }
         match a.expression() {
+            ExpressionRef::Symbol(name) => panic!("bind {name} before matrix evaluation"),
             ExpressionRef::Rational(r) => number(&r),
             ExpressionRef::Pi(r) => number(&r) * PI,
             ExpressionRef::Sum(terms) => terms.map(|(c, a)| number(c) * reference(a)).sum(),
@@ -401,8 +402,13 @@ fn gate_matrix_rz(theta: &crate::angle::Angle) -> [[C; 2]; 2] {
 pub(crate) fn circuit_unitary(circuit: &Circuit) -> Vec<Vec<C>> {
     let n = circuit.num_qubits;
     let mut mat = Mat::identity(n);
-    for gate in &circuit.gates {
+    fn apply(mat: &mut Mat, n: usize, gate: &Gate) {
         match gate {
+            Gate::Custom(c) => {
+                for term in c.expand() {
+                    apply(mat, n, &term)
+                }
+            }
             Gate::x(q) => mat.apply_single(gate_matrix_x(), *q as usize, n),
             Gate::h(q) => mat.apply_single(gate_matrix_h(), *q as usize, n),
             Gate::s(q) => mat.apply_single(gate_matrix_s(), *q as usize, n),
@@ -491,6 +497,9 @@ pub(crate) fn circuit_unitary(circuit: &Circuit) -> Vec<Vec<C>> {
                 panic!("circuit_unitary: measurement/reset is not a unitary operation")
             }
         }
+    }
+    for gate in &circuit.gates {
+        apply(&mut mat, n, gate)
     }
     // convert to Vec<Vec<C>> for external use
     (0..mat.dim)

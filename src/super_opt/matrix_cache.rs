@@ -44,6 +44,7 @@ pub(super) struct CachedMatrix {
 /// sound (see [`MatrixStore::take_from`]).
 #[derive(Debug, Default)]
 pub(super) struct MatrixStore {
+    pub(super) custom: Option<std::rc::Rc<super::custom::Table>>,
     // FxHash: this is probed once per emitted window (millions of times on
     // large circuits), and the keys are short gate sequences where SipHash's
     // per-lookup overhead dominates.
@@ -170,7 +171,14 @@ impl MatrixStore {
                 return Ok(None);
             }
         }
-        let synthesized_replacement = murm.and_then(|murm| murm.synthesize(&matrix));
+        let mut synthesized_replacement = murm.and_then(|murm| murm.synthesize(&matrix));
+        if let Some(rep) = self.custom.as_ref().and_then(|table| table.lookup(&matrix))
+            && synthesized_replacement
+                .as_ref()
+                .is_none_or(|s| rep.len() < s.len())
+        {
+            synthesized_replacement = Some(rep.to_vec());
+        }
         let entry_index = self.entries.len();
         self.entries.push(CachedMatrix {
             synthesized_replacement,
@@ -191,6 +199,7 @@ impl MatrixStore {
 /// fallback when the packed `u128` form below cannot represent the window.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 enum NormalizedGate {
+    Custom(String, Vec<usize>, Vec<NormalizedGate>),
     X(usize),
     H(usize),
     S(usize),
@@ -370,7 +379,8 @@ pub(super) fn gate_code(gate: &Gate) -> Option<GateCode> {
             let (a, b) = canonical_pair(*first, *second);
             (16, [*control, a, b], 3)
         }
-        Gate::rz(..)
+        Gate::Custom(_)
+        | Gate::rz(..)
         | Gate::p(..)
         | Gate::rx(..)
         | Gate::ry(..)
@@ -423,77 +433,86 @@ fn normalized_gate_key(
     support: &[Qubit],
     key: &mut Vec<NormalizedGate>,
 ) {
+    key.clear();
+    key.extend(
+        gate_indices
+            .iter()
+            .map(|&index| normalized_gate(&circuit.gates[index], support)),
+    );
+}
+
+fn normalized_gate(gate: &Gate, support: &[Qubit]) -> NormalizedGate {
     let local = |q| {
         support
             .binary_search(&q)
             .expect("window qubit is in support")
     };
-    key.clear();
-    key.extend(
-        gate_indices
-            .iter()
-            .map(|&gate_index| match &circuit.gates[gate_index] {
-                Gate::x(q) => NormalizedGate::X(local(*q)),
-                Gate::h(q) => NormalizedGate::H(local(*q)),
-                Gate::s(q) => NormalizedGate::S(local(*q)),
-                Gate::sdg(q) => NormalizedGate::Sdg(local(*q)),
-                Gate::z(q) => NormalizedGate::Z(local(*q)),
-                Gate::t(q) => NormalizedGate::T(local(*q)),
-                Gate::tdg(q) => NormalizedGate::Tdg(local(*q)),
-                Gate::y(q) => NormalizedGate::Y(local(*q)),
-                Gate::sx(q) => NormalizedGate::Sx(local(*q)),
-                Gate::swap(a, b) => {
-                    let (a, b) = canonical_pair(local(*a), local(*b));
-                    NormalizedGate::Swap(a, b)
-                }
-                Gate::cy { control, target } => NormalizedGate::Cy(local(*control), local(*target)),
-                Gate::ch { control, target } => NormalizedGate::Ch(local(*control), local(*target)),
-                Gate::cswap {
-                    control,
-                    first,
-                    second,
-                } => {
-                    let (a, b) = canonical_pair(local(*first), local(*second));
-                    NormalizedGate::Cswap(local(*control), a, b)
-                }
-                Gate::rz(..)
-                | Gate::p(..)
-                | Gate::rx(..)
-                | Gate::ry(..)
-                | Gate::cp { .. }
-                | Gate::crx { .. }
-                | Gate::cry { .. }
-                | Gate::crz { .. } => {
-                    unreachable!("parametric gates are SuperOpt window barriers")
-                }
-                Gate::cnot { control, target } => {
-                    NormalizedGate::Cnot(local(*control), local(*target))
-                }
-                Gate::cz { control, target } => {
-                    let (a, b) = canonical_pair(local(*control), local(*target));
-                    NormalizedGate::Cz(a, b)
-                }
-                Gate::ccx {
-                    control1,
-                    control2,
-                    target,
-                } => {
-                    let (a, b, target) =
-                        canonical_ccx(local(*control1), local(*control2), local(*target));
-                    NormalizedGate::Ccx(a, b, target)
-                }
-                Gate::ccz {
-                    control1,
-                    control2,
-                    target,
-                } => {
-                    let (a, b, c) =
-                        canonical_triple(local(*control1), local(*control2), local(*target));
-                    NormalizedGate::Ccz(a, b, c)
-                }
-                Gate::measure { .. } | Gate::reset(_) => {
-                    unreachable!("measurement and reset are SuperOpt window barriers")
-                }
-            }),
-    );
+    match gate {
+        // Include even unused formals. Their positions determine the width
+        // and the wire permutation of any cached replacement.
+        Gate::Custom(call) => NormalizedGate::Custom(
+            call.name().into(),
+            call.operands().iter().map(|&q| local(q)).collect(),
+            call.expand()
+                .map(|g| normalized_gate(&g, support))
+                .collect(),
+        ),
+        Gate::x(q) => NormalizedGate::X(local(*q)),
+        Gate::h(q) => NormalizedGate::H(local(*q)),
+        Gate::s(q) => NormalizedGate::S(local(*q)),
+        Gate::sdg(q) => NormalizedGate::Sdg(local(*q)),
+        Gate::z(q) => NormalizedGate::Z(local(*q)),
+        Gate::t(q) => NormalizedGate::T(local(*q)),
+        Gate::tdg(q) => NormalizedGate::Tdg(local(*q)),
+        Gate::y(q) => NormalizedGate::Y(local(*q)),
+        Gate::sx(q) => NormalizedGate::Sx(local(*q)),
+        Gate::swap(a, b) => {
+            let (a, b) = canonical_pair(local(*a), local(*b));
+            NormalizedGate::Swap(a, b)
+        }
+        Gate::cy { control, target } => NormalizedGate::Cy(local(*control), local(*target)),
+        Gate::ch { control, target } => NormalizedGate::Ch(local(*control), local(*target)),
+        Gate::cswap {
+            control,
+            first,
+            second,
+        } => {
+            let (a, b) = canonical_pair(local(*first), local(*second));
+            NormalizedGate::Cswap(local(*control), a, b)
+        }
+        Gate::rz(..)
+        | Gate::p(..)
+        | Gate::rx(..)
+        | Gate::ry(..)
+        | Gate::cp { .. }
+        | Gate::crx { .. }
+        | Gate::cry { .. }
+        | Gate::crz { .. } => {
+            unreachable!("parametric gates are SuperOpt window barriers")
+        }
+        Gate::cnot { control, target } => NormalizedGate::Cnot(local(*control), local(*target)),
+        Gate::cz { control, target } => {
+            let (a, b) = canonical_pair(local(*control), local(*target));
+            NormalizedGate::Cz(a, b)
+        }
+        Gate::ccx {
+            control1,
+            control2,
+            target,
+        } => {
+            let (a, b, target) = canonical_ccx(local(*control1), local(*control2), local(*target));
+            NormalizedGate::Ccx(a, b, target)
+        }
+        Gate::ccz {
+            control1,
+            control2,
+            target,
+        } => {
+            let (a, b, c) = canonical_triple(local(*control1), local(*control2), local(*target));
+            NormalizedGate::Ccz(a, b, c)
+        }
+        Gate::measure { .. } | Gate::reset(_) => {
+            unreachable!("measurement and reset are SuperOpt window barriers")
+        }
+    }
 }

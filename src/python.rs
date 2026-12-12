@@ -124,6 +124,8 @@ fn positive_bound(value: Option<usize>, name: &str) -> PyResult<Option<usize>> {
     decompose_rz = false,
     decompose_cz = false,
     decompose_ccx = false,
+    inline_custom_gates = false,
+    include_paths = None,
     rz_epsilon = crate::optimize::DEFAULT_RZ_EPSILON,
     parallel = false,
     superopt_qubits = None,
@@ -142,6 +144,8 @@ fn _optimize_qasm(
     decompose_rz: bool,
     decompose_cz: bool,
     decompose_ccx: bool,
+    inline_custom_gates: bool,
+    include_paths: Option<Vec<std::path::PathBuf>>,
     rz_epsilon: f64,
     parallel: bool,
     superopt_qubits: Option<usize>,
@@ -181,7 +185,14 @@ fn _optimize_qasm(
     };
 
     if crate::qasm3::is_qasm3(qasm) {
-        let program = crate::qasm3::parse(qasm).map_err(QasmError::new_err)?;
+        let resolved =
+            crate::qasm3::resolve_includes(qasm, include_paths.as_deref().unwrap_or_default())
+                .map_err(QasmError::new_err)?;
+        let program = crate::qasm3::parse_with_options(&resolved, inline_custom_gates)
+            .map_err(QasmError::new_err)?;
+        for warning in program.warnings() {
+            py.import("warnings")?.call_method1("warn", (warning,))?;
+        }
         let result = py
             .detach(|| program.optimize(&options))
             .map_err(|error| OptimizationError::new_err(error.to_string()))?;

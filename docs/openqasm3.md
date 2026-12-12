@@ -49,7 +49,7 @@ rz(theta) q[1];
 ```
 
 The measurement still writes to `flag`. The same condition selects the same branch.
-The value of `theta` is available only at run time, so the rotation stays in place.
+The rotation still reads `theta` at run time. The passes can use its name without knowing its value.
 
 The optimizer processes three **regions**. A region is a sequence of gates that the frontend can give to one pass pipeline.
 
@@ -57,10 +57,10 @@ The optimizer processes three **regions**. A region is a sequence of gates that 
 | --- | --- | --- |
 | True branch | H, H, X | The two H gates cancel. X remains. |
 | False branch | T, T | The two T gates combine to form S. |
-| After the rotation | X, X | The two X gates cancel. |
+| After the branch | RZ(theta), X, X | The two X gates cancel. RZ(theta) remains. |
 
-The report counts eight native operations before optimization and three after optimization.
-Both counts include the measurement and both branches. Neither count includes the unresolved rotation.
+The report counts nine operations before optimization and four after optimization.
+Both counts include the measurement, both branches, and the symbolic rotation.
 A single execution takes only one branch.
 
 ## Select the language version
@@ -95,7 +95,7 @@ A pass can use only part of a block if the block also contains classical operati
 3. It assigns local qubit numbers and appends the gate to the current circuit.
 4. When a statement ends the region, the frontend saves the circuit and its map back to the source.
 5. The optimizer runs the requested passes on each circuit independently.
-6. The writer replaces only the regions that changed. It copies the source between them.
+6. The writer replaces changed regions and applies the include and gate-name rules below. It copies the other source text.
 
 The frontend visits each arm of an `if` or `switch` separately.
 It processes a `for` or `while` body once. It leaves the number of iterations to the program.
@@ -146,6 +146,44 @@ It leaves the math function for the target compiler to evaluate.
 
 ## Parameters and register widths
 
+### Constant propagation and symbolic folding
+
+tzap propagates supported `const` bindings within their scope.
+For example, with `const float step = pi/4;`, two calls to `rz(step) q;` can become `s q;`.
+The declaration stays in the source. tzap does not propagate a value from a mutable assignment,
+predict a measurement, or select a branch.
+
+A run-time parameter can still participate in a rewrite.
+
+```qasm
+input angle[8] theta;
+qubit q;
+rz(theta) q;
+rz(theta) q;
+barrier q;
+rz(theta) q;
+rz(-theta) q;
+```
+
+The first two rotations combine to give `rz(2*theta) q;`. The rotations after the barrier cancel.
+The barrier stays in place. An assignment, a measurement, or a change of scope also ends a region.
+Two reads of the same name on opposite sides of that boundary cannot cancel.
+
+The frontend creates a symbol in the existing [angle package](../src/symbolic_angle/context.rs).
+`PhaseFoldRand` groups phases that act on the same Boolean function.
+`PhaseFoldPauli` groups rotations about matching Pauli operators.
+Both passes use the angle package to add or subtract symbolic coefficients.
+Neither pass samples a value for `theta`.
+
+The writer combines integer multiples and sums of compatible `angle` values.
+A sign change also works for `float`. A sum of two floats can round, so the writer
+keeps the input if a rewrite would introduce that sum. It also rejects mixed widths,
+implicit float-to-angle conversions, and sums that mix a symbol with a literal phase.
+Casts, calls, and division of a run-time angle stay in the source.
+Rotation synthesis skips unbound parameters.
+
+### Register widths
+
 A gate angle can be a run-time input. The example above uses `theta` this way.
 A [register width must be a compile-time constant](https://openqasm.com/versions/3.1/language/types.html#compile-time-constants).
 For example, `const uint[8] n = 4; qubit[n] data;` declares four qubits.
@@ -193,10 +231,37 @@ It shares the native gate table with the 2.0 parser.
 The 3.1 writer can emit `sx`, `swap`, `cswap`, `crx`, and `cry` directly.
 It can write a native CCZ as `ctrl(2) @ z`.
 
-For any other include, tzap stops before it runs the passes.
-The diagnostic gives the line number and the file name. The CLI leaves the output file untouched.
-Python raises `tzap.QasmError`. To optimize the program, replace the include with the definitions from the file.
-The optimizer does not search the file system for includes.
+The CLI reads other files at the position of the `include` statement.
+It first searches the directory of the file that contains the statement.
+For standard input it starts in the current directory.
+For nested includes it then checks the main input directory and the directories
+specified by `-I` or `--include-path`, in order. The output contains the imported source.
+A later run can use the output without those files.
+
+```sh
+tzap main.qasm -I ./gates -I ./vendor -O3 -o out.qasm
+```
+
+In Python, supply `include_paths` to enable file access for a string.
+The Rust parser also requires an explicit step for file access.
+
+```python
+result = tzap.optimize_qasm(source, include_paths=["./gates"], inline_custom_gates=True)
+```
+
+```rust,ignore
+let text = tzap::qasm3::resolve_includes(source, &["./gates".into()])?;
+let program = tzap::qasm3::parse_with_options(&text, true)?;
+for warning in program.warnings() {
+    eprintln!("{warning}");
+}
+```
+
+Use file access only with trusted programs. Search paths allow absolute names and `..`.
+A missing file, an include cycle, or an expansion beyond the size or depth limit stops
+the run before optimization. The CLI leaves the output file untouched.
+Python raises `tzap.QasmError`. An imported calibration can affect later gate calls.
+tzap must resolve the imports before it can decide which operations are safe to rewrite.
 
 A program that uses only the built-in `U` and `gphase` operations needs no added include.
 
@@ -205,7 +270,8 @@ A program that uses only the built-in `U` and `gphase` operations needs no added
 | Native gate | Keep its native representation for the passes. Apply requested decompositions only in eligible regions. |
 | `U`, `u2`, `u3` | Use an equivalent sequence of axis rotations when the overall phase cannot be observed. |
 | `ctrl`, `negctrl`, `inv`, `pow` | Resolve supported controls, inverses, and bounded integer powers. Keep unsupported combinations intact, including `negctrl(n)` for `n > 1`. |
-| User-defined `gate` | Preserve the definition and calls. Recognize a native CCZ call only when the complete definition matches a known implementation. |
+| `cu` | Keep the general call. For constant arguments with a zero first angle, use phase on the control and controlled phase on the pair. |
+| User-defined `gate` | Use a validated custom operation, expand the call on request, or preserve it as a boundary. Apply the same rules to local and imported gates. |
 | `def` subroutine | Optimize eligible regions in the body. Keep the call and its arguments in place. |
 | `extern` | Keep the declaration and calls. The optimizer never executes external code. |
 
@@ -213,6 +279,13 @@ A control can make a global phase observable.
 For example, a full turn about Z adds a phase of −1 to the target state.
 With a control, that sign applies to only one control state.
 The frontend keeps the controlled rotation distinct and avoids phase-losing expansions under a control.
+
+This also affects `cu(theta, phi, lambda, gamma)`.
+The [3.1 definition](https://openqasm.com/versions/3.1/language/standard_library.html#gate-cu)
+uses a phase of `gamma` with controlled `U`.
+The [reference include file](https://github.com/openqasm/openqasm/blob/main/examples/stdgates.inc)
+uses `gamma - theta/2` instead. With a zero first parameter, both give the same result.
+For other values, tzap preserves the call so the target compiler applies its convention.
 
 ### What the passes see
 
@@ -234,17 +307,63 @@ cx q[1], q[2];
 cx q[1], q[2];
 ```
 
-The first `cx` goes into one circuit. The call to `rccx` ends that circuit.
-The last three gates go into a second circuit. O3 can remove the final pair.
-The two calls to `cx q[0], q[1]` stay on their respective sides of `rccx`.
-Replacing `rccx` with `ccx` could change relative phases even if both gates have the same truth table.
+If the definition of `rccx` uses the usual H, T, Tdg and CX sequence, all five
+operations enter one circuit. The second operation is `Gate::Custom`. It contains
+a reference to the validated definition and an ordered list of qubits. Its matrix is the
+product of the matrices of the operations in the body. Exchanging its two controls
+can change the phase. Replacing it with an ordinary CCX can also change the phase.
 
-The same rule applies when a local definition uses a familiar name.
-For example, the shared name table accepts `cu1` as a spelling of controlled phase.
-A local `gate cu1(p0) a, b { ... }` takes precedence. The writer keeps its definition
-and each call. Static native gate counts exclude these calls and the gates in their definitions.
-Use these counts to compare the work exposed to the passes. They do not give the cost of
-executing the full program.
+A pass without a rule for this gate preserves it and the dependencies on its qubits.
+O3 can remove the final pair of CX gates. SuperOpt can also remove two consecutive
+calls to the same `rccx` on the same ordered qubits. It checks the complete unitary
+of a candidate window up to one overall phase.
+
+### When SuperOpt can use a custom gate
+
+A definition must have no parameters and use one to three qubits.
+The frontend must be able to expand the entire body into at most 256 supported
+fixed operations. The exact cyclotomic matrix calculation must succeed.
+For example, `p(pi/4)` can become T in a definition. A general rotation remains outside
+this check. tzap does not attempt to prove that every possible expression has a
+matrix in the ring.
+
+In the default `auto` mode, SuperOpt builds a small table for the custom definitions
+used in the current circuit. It tries ordered placements of single calls and pairs
+that contain a custom call. For example, if `duo a,b` means `h a; cx a,b;`,
+SuperOpt can replace that two-gate sequence with one call to `duo`.
+It checks the exact matrix after a lookup. The table uses at most 16 definitions
+and 4096 candidates per width. These limits restrict the search for replacements.
+They do not change the input matrix. Explicit synthesis bases and `base` exclude
+custom replacements. The shared native cache on disk contains no local definitions.
+
+### When to inline
+
+Use `--inline-custom-gates` to expose the operations inside a gate to all passes.
+The frontend binds actual parameters and qubits, then expands nested calls
+before optimization. It uses the constants in scope at each definition.
+This option also works for supported parameterized gates and gates with more
+than three qubits. A gate formal uses continuous arithmetic. For example,
+passing an integer to a gate does not make division of its formal parameter
+an integer division.
+
+The original definition remains available to other calls. A modifier on a custom
+call, an unsupported expression, a barrier in the body, or an unresolved child
+can prevent expansion. The frontend then keeps the entire call. It never emits
+a partial expansion. A call that stays outside the circuit ends the region.
+
+### When a file redefines an internal gate
+
+The internal operation takes precedence. tzap warns with the name and line number,
+and removes or replaces the conflicting definition in the output.
+This rule can change a program that deliberately assigns a different meaning
+to a built-in name. Rename such a gate and its calls to preserve the local meaning.
+For example, a conflicting `cu1` becomes a definition that calls `cp`.
+A recognized equivalent CCZ definition can stay in the file.
+Calibrated names stay outside the optimizer.
+
+The report counts each exact custom call once. With inlining, it counts the expanded
+operations instead. It excludes definitions and calls left outside the circuits.
+These static counts describe the work exposed to the passes.
 
 ## Timing, calibrations, and output
 
@@ -272,6 +391,9 @@ PBC conversion and visualization require OpenQASM 2 input.
 | --- | --- |
 | [src/main.rs](../src/main.rs) and [src/python.rs](../src/python.rs) | Select the frontend and return the output and report. |
 | [src/qasm3/syntax.rs](../src/qasm3/syntax.rs) | Parse statements, expressions, scopes, and source positions. |
+| [src/qasm3/imports.rs](../src/qasm3/imports.rs) | Find and expand imported files. |
+| [src/qasm3/custom.rs](../src/qasm3/custom.rs) | Bind gate parameters and validate custom operations. |
+| [src/super_opt/custom.rs](../src/super_opt/custom.rs) | Build and check candidate replacements for local gates. |
 | [src/qasm3/value.rs](../src/qasm3/value.rs) | Evaluate supported constants with type and width checks. |
 | [src/qasm3/wires.rs](../src/qasm3/wires.rs) | Resolve storage locations, aliases, and indices. |
 | [src/qasm3/lower.rs](../src/qasm3/lower.rs) | Form circuits and apply the rules for native gates. |
@@ -309,6 +431,11 @@ uv run --extra test python -m pytest tests/python/test_python_cli.py tests/pytho
 
 ### Run the paired OpenQASM 3.0 benchmarks
 
+The [custom gate tests](../tests/qasm3_custom.rs) exercise the CLI flags, include order,
+diagnostics, and both phase passes. The [matrix checks](../tests/python/test_qasm3_custom.py)
+compare all six operand orders of a relative-phase Toffoli. They also bind run-time
+parameters after optimization and compare the resulting operators.
+
 The [benchmark tests](../tests/python/test_qasm3_benchmarks.py) include small examples of
 the `mbu` and `reqomp` circuits. To include the full collection, set the path to the
 directory that contains the circuit families.
@@ -320,7 +447,10 @@ TZAP_QASM3_BENCHMARKS="$HOME/Downloads/benchmark-circuits" \
 
 The tests read each `*/*.qasm3` file, run O3, parse the output independently and run O3 again.
 They check that the second run leaves the output unchanged.
-They compare the custom calls, classical statements and control boundaries in order.
-For the changed gate sequences, they use Boolean polynomials for reversible operations,
+They compare the classical statements and control boundaries in order.
+For the changed gate sequences, they use Boolean decision diagrams for bits and RCCX phases,
 exact rational coefficients for Y rotations, and small matrices for Hadamard blocks.
 This comparison assumes the collection's one-instruction-per-line format and gate set.
+A second test expands each benchmark `rccx` call independently into nine gates.
+It compares O3 on that source with O3 using `--inline-custom-gates`.
+The comparison accepts equivalent spacing and spellings of pi fractions.

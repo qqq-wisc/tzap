@@ -62,13 +62,13 @@ else { x q; barrier q; x q; }
     source.write_text(program, encoding="utf-8")
     completed = run_module(source, "-O3", "-o", output)
     assert completed.returncode == 0, completed.stderr
-    assert output.read_text(encoding="utf-8") == program.replace("h q; h q;", "")
+    assert output.read_text(encoding="utf-8") == program.replace("h q; h q; ", "")
 
     source.write_text(program + 'include "missing.inc";', encoding="utf-8")
     rejected = run_module(source, "-O3", "-o", output)
     assert rejected.returncode != 0
     assert "missing.inc" in rejected.stderr
-    assert output.read_text(encoding="utf-8") == program.replace("h q; h q;", "")
+    assert output.read_text(encoding="utf-8") == program.replace("h q; h q; ", "")
 
 
 def test_module_optimizes_to_output_flag(tmp_path):
@@ -182,6 +182,9 @@ def test_main_forwards_every_optimizer_flag(monkeypatch, tmp_path, rotation_flag
             "-Osuper",
             "--fixpoint",
             rotation_flag,
+            "--inline-custom-gates",
+            "-I",
+            "gates",
             "--decompose-cz",
             "--decompose-ccx",
             "--superopt-gates",
@@ -200,6 +203,8 @@ def test_main_forwards_every_optimizer_flag(monkeypatch, tmp_path, rotation_flag
             "passes": None,
             "fixpoint": True,
             "decompose_rotations": True,
+            "inline_custom_gates": True,
+            "include_paths": [str(tmp_path), "gates"],
             "decompose_cz": True,
             "decompose_ccx": True,
             "superopt_gates": "base",

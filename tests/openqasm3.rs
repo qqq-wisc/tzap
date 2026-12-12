@@ -179,11 +179,11 @@ let all = pair ++ ψ[0:2:2];
 x all; x ψ; h extra; h extra;
 ccz ψ[0],ψ[1],ψ[2]; ctrl @ ccz extra,ψ[0],ψ[1],ψ[2];";
     let out = cancel(src);
-    assert!(out.contains("gate ccz a,b,c { x c; x c; gphase(pi/3); }"));
+    assert!(out.contains("gate ccz a,b,c { ctrl(2) @ z a,b,c; }"));
     assert!(out.contains("if (b) {  }"));
     assert!(out.contains("let all = pair ++ ψ[0:2:2];"));
     assert!(!out.contains("x all;"));
-    assert!(out.contains("ccz ψ[0],ψ[1],ψ[2]; ctrl @ ccz extra,ψ[0],ψ[1],ψ[2];"));
+    assert!(out.contains("ctrl(2) @ z all[2],all[1],all[3]; ctrl @ ccz extra,ψ[0],ψ[1],ψ[2];"));
     let out = cancel("qubit[3] q; let rev = q[2:-1:0]; z rev; z q[1];");
     assert!(
         out.contains("z rev[0];") && out.contains("z rev[2];"),
@@ -200,7 +200,7 @@ cx q[0],q[1]; cz q[1],q[2]; ccx q[0],q[1],q[2]; ctrl(2) @ z q[0],q[1],q[2];
 p(0.125) q[0]; y q[1]; sx q[2]; rx(pi/5) q[0]; ry(pi/6) q[0]; swap q[0],q[1];
 cy q[1],q[2]; cp(pi/9) q[0],q[1]; crx(pi) q[1],q[2]; cry(pi) q[0],q[1];
 crz(pi/2) q[1],q[2]; ch q[1],q[2]; cswap q[0],q[1],q[2];
-c = measure q[0]; reset q[2];";
+c = measure q[0]; reset q[2]; gate local3 a { h a; t a; } local3 q[0];";
     let p = parse(body).unwrap();
     assert_eq!(p.gate_count(), GateKind::ALL.len());
     assert_eq!(p.gate_set().iter().collect::<Vec<_>>(), GateKind::ALL);
@@ -363,7 +363,7 @@ fn calibrated_custom_and_runtime_operations_cannot_be_reinterpreted() {
 }
 
 #[test]
-fn native_ccz_requires_exact_body_even_when_called_without_modifiers() {
+fn native_ccz_keeps_equivalent_definitions_and_warns_on_conflicts() {
     for body in [
         "h a; ccx c,b,a; h a;",
         "ctrl(2) @ z a,b,c;",
@@ -388,6 +388,15 @@ fn native_ccz_requires_exact_body_even_when_called_without_modifiers() {
         "ctrl(2) @ z b,b,c;",
     ] {
         let src = format!("{HEADER}gate ccz a,b,c {{ {body} }} qubit[3] q; ccz q[0],q[1],q[2];");
-        assert_eq!(parse(&src).unwrap().regions().len(), 0);
+        let program = parse(&src).unwrap();
+        assert!(program.gate_set().contains(GateKind::Ccz));
+        assert!(program.warnings()[0].contains("ccz"));
+        assert!(
+            program
+                .optimize(&Options::default())
+                .unwrap()
+                .qasm
+                .contains("gate ccz a,b,c { ctrl(2) @ z a,b,c; }")
+        );
     }
 }

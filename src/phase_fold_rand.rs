@@ -159,6 +159,16 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
                 &mut skip,
                 ctx,
             ),
+            Gate::p(theta, q) if theta.has_symbols() => record_angle(
+                &qubits,
+                *q,
+                theta.clone(),
+                idx,
+                &mut live,
+                &mut fingerprint_to_group,
+                &mut skip,
+                ctx,
+            ),
             Gate::p(..)
             | Gate::y(_)
             | Gate::sx(_)
@@ -171,6 +181,7 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
             | Gate::cry { .. }
             | Gate::crz { .. }
             | Gate::ch { .. }
+            | Gate::Custom(_)
             | Gate::cswap { .. } => {
                 // Native transfer rules are separate work. End the current
                 // phase-analysis region and retain this operation verbatim.
@@ -252,7 +263,11 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
             continue;
         }
         if let Some((qubit, angle)) = &emit_at[idx] {
-            angle.emit(&mut output, *qubit);
+            if matches!(gate, Gate::p(..)) && angle.has_symbols() {
+                output.apply(Gate::p(angle.clone(), *qubit));
+            } else {
+                angle.emit(&mut output, *qubit);
+            }
         } else {
             output.apply(gate);
         }

@@ -590,3 +590,20 @@ fn inline_addition_fast_paths_match_reference_at_integer_boundaries() {
         }
     }
 }
+
+#[test]
+fn unbound_angles_are_exact_and_never_assumed_zero() {
+    let mut ctx = AngleContext::default();
+    let a = ctx.symbol("θ").unwrap();
+    let b = ctx.symbol("theta").unwrap();
+    assert_ne!(a, b);
+    assert_eq!(a, AngleContext::default().symbol("θ").unwrap());
+    assert_eq!(a.prove_zero(), Proof::Unknown);
+    assert!(a.to_f64_lossy().is_err());
+    assert!(a.to_f64_exact().is_none());
+    let sum = ctx.add(&a, &b).unwrap();
+    assert!(sum.has_symbols());
+    assert_eq!(ctx.sub(&sum, &a).unwrap(), b);
+    assert_eq!(ctx.sub(&a, &a).unwrap(), Angle::ZERO);
+    assert!(ctx.symbol("a+b").is_err());
+}

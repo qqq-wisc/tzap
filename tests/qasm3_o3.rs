@@ -61,7 +61,7 @@ fn a_pass_can_cancel_on_each_side_but_never_across_a_boundary() {
         "for int i in [0:1] {}",
         "while (b) { break; }",
         "{}",
-        "rz(theta) q;",
+        "rz(sin(theta)) q;",
         "pow(0.5) @ x q;",
         "ctrl @ U(0,pi,pi) q,r;",
         "negctrl(2) @ gphase(pi) q,r;",

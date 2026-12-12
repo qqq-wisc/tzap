@@ -29,6 +29,7 @@ fn matrices(source: &str) -> Vec<Circuit> {
 fn check_paths(arms: [&str; 2], options: Options) {
     let s = format!(
         "OPENQASM 3.1; include \"stdgates.inc\"; input bool choose;
+        gate rel u,v,w {{ h w; t w; cx v,w; tdg w; cx u,w; t w; cx v,w; tdg w; h w; }}
         qubit a; qubit b; qubit c;
         if (choose) {{ {} }} else {{ {} }}",
         arms[0], arms[1]
@@ -48,8 +49,8 @@ fn check_paths(arms: [&str; 2], options: Options) {
 #[test]
 fn every_pass_preserves_both_branch_unitaries() {
     let arms = [
-        "ctrl @ swap c,b,a; ccx b,c,a; cz b,a; x b; x b; t c; h a;",
-        "ctrl(2) @ z b,a,c; cp(pi/2) a,c; rx(pi/4) c; h c; h c; s a;",
+        "ctrl @ swap c,b,a; ccx b,c,a; rel c,a,b; cz b,a; x b; x b; t c; h a;",
+        "ctrl(2) @ z b,a,c; cp(pi/2) a,c; rx(pi/4) c; h c; rel b,c,a; h c; s a;",
     ];
     for pass in PassName::ALL
         .iter()
@@ -102,6 +103,8 @@ fn seeded_rewrite_round_trips() {
         "crx(pi/4) b,c;",
         "cry(pi/3) a,c;",
         "y b;",
+        "rel c,a,b;",
+        "rel a,c,b;",
     ];
     for _ in 0..48 {
         let mut arm = || {
@@ -150,7 +153,10 @@ fn bound_constants_do_not_leak_past_shadowing_or_classical_writes() {
         float theta = 0.0; rz(theta) q; theta = 1.0; rz(theta) q;
     } rz(theta) q; rz(theta) q;";
     let p = parse(s).unwrap();
-    assert_eq!(p.regions().len(), 1);
+    assert_eq!(p.regions().len(), 3);
+    for region in p.regions().take(2) {
+        assert!(region.gates()[0].angle().unwrap().has_symbols());
+    }
     let out = p
         .optimize(&Options {
             level: Level::O1,

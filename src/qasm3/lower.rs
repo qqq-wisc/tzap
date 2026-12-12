@@ -2,6 +2,7 @@
 //! control to a projective decomposition (in particular U or a user gate).
 use super::{
     Program, Region,
+    custom::{Resolved, Template},
     syntax::{Block, Call, Kind, Statement},
     value::{eval, integer},
     wires::{Index, Lanes, Scope, Wire},
@@ -16,7 +17,7 @@ use std::{
     ops::Range,
 };
 
-struct Operation {
+pub(super) struct Operation {
     gate: Native,
     params: Vec<Angle>,
     negative: Vec<usize>,
@@ -24,7 +25,7 @@ struct Operation {
 }
 
 impl Operation {
-    fn resolve(call: &Call<'_>, scope: &Scope<'_>) -> Result<Option<Self>, String> {
+    pub(super) fn resolve(call: &Call<'_>, scope: &Scope<'_>) -> Result<Option<Self>, String> {
         use Native::*;
         if scope.custom.contains(call.name) || scope.custom.contains("U") {
             return Ok(None);
@@ -93,6 +94,11 @@ impl Operation {
         else {
             return Ok(None);
         };
+        if params.iter().any(Angle::has_symbols)
+            && (controls != 0 || !matches!(gate, Rz | Rx | Ry | P))
+        {
+            return Ok(None);
+        }
         for _ in 0..controls {
             gate = match gate {
                 X => Cx,
@@ -149,7 +155,10 @@ impl Operation {
         }))
     }
 
-    fn emit(&self, q: &[u32], out: &mut Vec<Gate>) {
+    pub(super) fn cost(&self) -> usize {
+        self.repeat * self.gate.emitted() + self.negative.len() * 2
+    }
+    pub(super) fn emit(&self, q: &[u32], out: &mut Vec<Gate>) {
         for &i in &self.negative {
             out.push(Gate::x(q[i]))
         }
@@ -184,6 +193,7 @@ struct Builder<'a> {
     gates: Vec<Gate>,
     single: bool,
     uses_library: bool,
+    force: bool,
 }
 
 impl<'a> Builder<'a> {
@@ -203,7 +213,9 @@ impl<'a> Builder<'a> {
         circuit.gates = b.gates;
         let mut shadowed = GateSet::EMPTY;
         for name in &scope.custom {
-            if let Some(kind) = crate::circuit::GateKind::parse(name) {
+            if let Some(kind) = crate::circuit::GateKind::parse(name)
+                && kind != crate::circuit::GateKind::Custom
+            {
                 shadowed.insert(kind)
             }
             if *name == "z" {
@@ -211,7 +223,17 @@ impl<'a> Builder<'a> {
             }
         }
         p.regions.push(Region {
+            angle_widths: if circuit
+                .gates()
+                .iter()
+                .any(|g| g.angle().is_some_and(Angle::has_symbols))
+            {
+                scope.constants.angle_widths()
+            } else {
+                HashMap::new()
+            },
             circuit,
+            force: b.force,
             names: b.names,
             spans: b.spans,
             single: b.single,
@@ -223,7 +245,7 @@ impl<'a> Builder<'a> {
 
     fn add(
         &mut self,
-        op: Operation,
+        op: Resolved,
         args: Vec<Lanes<'a>>,
         stmt: &Statement,
         scope: &Scope<'_>,
@@ -272,14 +294,19 @@ impl<'a> Builder<'a> {
             self.finish(p, scope)
         }
         self.indices.extend(local);
-        if width > 1 || op.repeat > 1 {
+        self.force |= matches!(op, Resolved::Expanded(_));
+        if width > 1 || op.cost() > 1 || matches!(op, Resolved::Expanded(_)) {
             p.budget = p
                 .budget
-                .checked_sub(width * (op.repeat * op.gate.emitted() + op.negative.len() * 2))
+                .checked_sub(
+                    width
+                        .checked_mul(op.cost())
+                        .ok_or("gate expansion limit exceeded")?,
+                )
                 .ok_or("gate expansion limit exceeded")?;
         }
         for lane in 0..width {
-            let mut q = [0; 3];
+            let mut q = smallvec::SmallVec::<[u32; 3]>::from_elem(0, args.len());
             for (i, arg) in args.iter().enumerate() {
                 let id = self.intern(&arg[if arg.len() == 1 { 0 } else { lane }]);
                 if q[..i].contains(&id) {
@@ -289,7 +316,8 @@ impl<'a> Builder<'a> {
             }
             op.emit(&q, &mut self.gates);
         }
-        self.uses_library |= !matches!(call.name, "U" | "gphase");
+        self.uses_library |=
+            !scope.definitions.contains_key(call.name) && !matches!(call.name, "U" | "gphase");
         self.spans.push(stmt.span.clone());
         self.single = stmt.single;
         Ok(())
@@ -317,7 +345,14 @@ impl Program<'_> {
             };
             if !stmt.annotated
                 && let Kind::Call(call) = &stmt.kind
-                && let Some(op) = Operation::resolve(call, &scope).map_err(&line_error)?
+                && let Some(op) = (if let Some(def) = scope.definitions.get(call.name) {
+                    def.instantiate(call, &scope, self.inline)
+                } else if call.name == "cu" && !scope.custom.contains(call.name) {
+                    super::custom::cu(call, &scope)
+                } else {
+                    Operation::resolve(call, &scope).map(|op| op.map(Resolved::Native))
+                })
+                .map_err(&line_error)?
             {
                 let mut args = Vec::new();
                 for arg in &call.operands {
@@ -346,13 +381,14 @@ impl Program<'_> {
                 return Err(line_error(format!("duplicate declaration '{name}'")));
             }
             match &stmt.kind {
+                Kind::Include("stdgates.inc") if scope.standard => {
+                    self.overrides.push((stmt.span.clone(), String::new()))
+                }
                 Kind::Include("stdgates.inc") => scope.standard = true,
                 // An external file can supply calibrations for any gate.
                 // Fail before running passes or writing any output.
                 Kind::Include(name) => {
-                    return Err(line_error(format!(
-                        "unresolved include '{name}': tzap only provides stdgates.inc. Inline the external definitions before optimizing."
-                    )));
+                    return Err(line_error(super::imports::unresolved(name)));
                 }
                 Kind::NativeCcz => {
                     if stmt.annotated
@@ -364,8 +400,18 @@ impl Program<'_> {
                         scope.custom.insert("ccz");
                     }
                 }
-                Kind::Definition(name) => {
-                    scope.custom.insert(name);
+                Kind::Definition(def) => {
+                    if super::custom::is_internal(def.name) && !scope.custom.contains(def.name) {
+                        self.override_definition(stmt, def.name, &mut scope);
+                    } else if scope.custom.insert(def.name) && !stmt.annotated {
+                        if let Some(template) = Template::compile(def, &scope) {
+                            scope
+                                .definitions
+                                .insert(def.name, std::sync::Arc::new(template));
+                        }
+                    } else {
+                        scope.definitions.remove(def.name);
+                    }
                 }
                 Kind::Constant(name, ty, s) => scope.constant(name, ty, s),
                 Kind::Declare(d, init) => {

@@ -196,16 +196,22 @@ that body even if the replacement contains zero or several gates.
   bounded integer powers, and controls with known native equivalents.
   A native CCZ can be emitted as `ctrl(2) @ z`.
 - Classical statements, measurements, resets, barriers, pragmas, annotations,
-  and unresolved calls end a run. Custom gate definitions and calls stay
-  intact because a controlled call can observe the body's global phase.
-  The exception is a call to a verified native CCZ definition, such as
-  `gate ccz a,b,c { h c; ccx a,b,c; h c; }`. Its definition is preserved.
+  and unresolved calls end a run. A validated fixed gate on up to three
+  qubits can enter as `Gate::Custom`. SuperOpt checks the exact matrix.
+  The default synthesis basis can reuse these calls as replacements.
+  Use `qasm3::parse_with_options(source, true)` to expand eligible calls
+  before the passes. A modified custom call stays intact.
+  Internal gates take precedence on a name conflict. Check `Program::warnings()`
+  for the names and lines of ignored definitions.
   Timed statements, boxes, calibration bodies, and calibrated gate names
   are preserved. Subroutines stay intact when the source uses `durationof`
   or a box with a specified duration.
-- The frontend provides `stdgates.inc`. Other includes cause a parse error
-  with the file name and line number. Inline the definitions before running
-  tzap. The frontend does not read external files.
+- The frontend provides `stdgates.inc`. For trusted external files, call
+  `qasm3::resolve_includes(source, directories)` and pass the returned text
+  to the parser. This step expands nested includes in source order.
+  The CLI searches relative to the input and accepts repeatable `-I` paths.
+  Python string input requires `include_paths` for external files.
+  A missing file or a cycle stops the run before optimization.
 - This is a source optimizer. It checks syntax and resolved gate operands
   but leaves general classical type checking, external linking, and scheduling
   to the target compiler. Decomposition applies only to eligible regions.
@@ -220,8 +226,11 @@ uncertain promotions and overflow in the source. For classical constants of
 type `float[32]` or `float[64]`, it checks for rounding before substitution.
 It assumes binary64 for an unsized `float`.
 Explicit `angle[n]` constants can enter a pass when representable exactly
-as ticks, with modular addition and truncating division. Runtime parameters,
-casts, calls, and unsupported arithmetic stay in source. This model does
+as ticks, with modular addition and truncating division. Runtime `angle` and
+`float` names can enter P and axis rotations as symbols. Both phase passes
+can cancel opposite angles. The writer checks widths and avoids introducing
+floating-point arithmetic that can round. Casts, calls, and unsupported
+arithmetic stay in source. This model does
 not simulate target-specific floating-point or gate-binding rounding.
 
 Before using a floating-point gate argument, tzap compares its exact value

@@ -304,6 +304,11 @@ impl UnitaryMatrix {
             qubit_bit(num_qubits, local)
         };
         match gate {
+            Gate::Custom(call) => {
+                for term in call.expand() {
+                    self.apply_gate_left(&term, support)?;
+                }
+            }
             Gate::x(q) => self.apply_controlled_x_left(0, bit(q)),
             Gate::h(q) => return self.apply_h_left(bit(q)),
             Gate::s(q) => self.apply_phase_left(bit(q), 2),

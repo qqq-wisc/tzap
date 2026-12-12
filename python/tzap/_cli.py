@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 
 from ._core import TzapError, optimize_qasm
 from ._native import __version__
@@ -27,6 +28,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--decompose-rotations", "--decompose-rz", action="store_true")
     parser.add_argument("--decompose-cz", action="store_true")
     parser.add_argument("--decompose-ccx", action="store_true")
+    parser.add_argument("--inline-custom-gates", action="store_true")
+    parser.add_argument("-I", "--include-path", action="append", default=[])
     parser.add_argument("--superopt-gates", default="auto")
     parser.add_argument("--epsilon", type=float, default=1e-10)
     parser.add_argument("--parallel", action="store_true")
@@ -53,6 +56,8 @@ def main(argv: list[str] | None = None) -> int:
             decompose_rotations=args.decompose_rotations,
             decompose_cz=args.decompose_cz,
             decompose_ccx=args.decompose_ccx,
+            inline_custom_gates=args.inline_custom_gates,
+            include_paths=[str(Path(args.input).parent), *args.include_path],
             superopt_gates=args.superopt_gates,
             rz_epsilon=args.epsilon,
             parallel=args.parallel,

@@ -36,7 +36,7 @@ pub(super) type Block<'a> = Vec<Statement<'a>>;
 
 pub(super) enum Kind<'a> {
     Include(&'a str),
-    Definition(&'a str),
+    Definition(Definition<'a>),
     NativeCcz,
     Subroutine(Vec<Decl<'a>>, Block<'a>),
     Branches(Vec<Block<'a>>),
@@ -57,11 +57,20 @@ pub(super) struct Decl<'a> {
     pub size: Option<&'a str>,
 }
 
+pub(super) struct Definition<'a> {
+    pub name: &'a str,
+    pub params: Vec<&'a str>,
+    pub qubits: Vec<&'a str>,
+    pub body: Block<'a>,
+}
+
+#[derive(Clone)]
 pub(super) struct Operand<'a> {
     pub name: &'a str,
     pub indices: Vec<&'a str>,
 }
 
+#[derive(Clone)]
 pub(super) struct Call<'a> {
     pub modifiers: Vec<(&'a str, Option<&'a str>)>,
     pub name: &'a str,
@@ -300,9 +309,9 @@ peg::parser! {
             "include" prelude() file:string() _ ";" {Kind::Include(file)}
             / kw("gate") name:id() _ params:("(" _ p:list(<id()>)? _ ")" _ {p})?
                 qubits:list(<id()>) _ body:scope(d) {
-                if name=="ccz" && params.flatten().is_none() && is_ccz(&qubits,&body) {
+                if name=="ccz" && params.as_ref().is_none_or(Option::is_none) && is_ccz(&qubits,&body) {
                     Kind::NativeCcz
-                } else {Kind::Definition(name)}
+                } else {Kind::Definition(Definition{name,params:params.flatten().unwrap_or_default(),qubits,body})}
             }
             / kw("box") size(d)? _ scope(d) {Kind::Fence}
             / kw("cal") cal_body(d) {Kind::Fence}

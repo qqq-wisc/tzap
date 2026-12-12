@@ -7,6 +7,7 @@ The compact examples always run. No benchmark files are written.
 import os
 import re
 from collections import defaultdict
+from difflib import SequenceMatcher
 from fractions import Fraction
 from pathlib import Path
 
@@ -33,14 +34,28 @@ RCCX = """gate rccx a, b, t0 {
 """
 
 # Each benchmark instruction occupies a line. Keep every other line fixed,
-# including custom gate bodies, calls, measurement targets and branch braces.
-GATE = re.compile(r"(x|cx|ccx|id|h|z|ry|U)(?:\((.*)\))? (q\[\d+\](?:, *q\[\d+\])*);")
+# including custom gate bodies, measurement targets and branch braces.
+GATE = re.compile(
+    r"(x|cx|ccx|rccx|id|h|z|ry|U)(?:\((.*)\))? (q\[\d+\](?:, *q\[\d+\])*);"
+)
 WIRE = re.compile(r"q\[(\d+)\]")
 
 
 def _runs(source):
     gates = []
+    # Check the known, equivalent controlled-phase definitions and aliases.
+    for a, b in (("a", "b"), ("_gate_q_0", "_gate_q_1")):
+        body = f"""gate cu1(p0) {a}, {b} {{
+  p(0.5*p0) {a};
+  cx {a}, {b};
+  p((-0.5)*p0) {b};
+  cx {a}, {b};
+  p(0.5*p0) {b};
+}}"""
+        source = source.replace(body, "gate cu1(lambda) a,b { cp(lambda) a,b; }")
+    source = source.replace("cu1(pi/2) q[", "cp(((1.0/2.0)*pi)) q[")
     for line in source.splitlines():
+        line = line.strip().replace(", ", ",")
         if not line.strip():
             continue
         match = GATE.fullmatch(line.strip())
@@ -59,11 +74,57 @@ def _angle(expression):
     return Fraction(numerator) / (Fraction(denominator) if slash else 1)
 
 
-def _signature(gates, wires):
-    # A bit is a polynomial over GF(2). A monomial is a bit mask of input
-    # variables. Set XOR implements addition, mask OR implements product.
-    bits = {wire: {1 << i} for i, wire in enumerate(sorted(wires))}
+class _Booleans:
+    """A shared reduced ordered decision diagram. IDs 0 and 1 are constants."""
+
+    def __init__(self):
+        self.nodes = [None, None]
+        self.ids = {}
+        self.cache = {}
+
+    def node(self, var, low, high):
+        if low == high:
+            return low
+        key = var, low, high
+        if key not in self.ids:
+            assert len(self.nodes) < 250_000
+            self.ids[key] = len(self.nodes)
+            self.nodes.append(key)
+        return self.ids[key]
+
+    def apply(self, a, b, product=False):
+        if a > b:
+            a, b = b, a
+        if a == b:
+            return a if product else 0
+        if not a:
+            return 0 if product else b
+        if a == 1 and product:
+            return b
+        key = (a, b, product)
+        if key not in self.cache:
+            var, lo, hi = self.nodes[b]
+            v, x, y = self.nodes[a] if a > 1 else (var, a, a)
+            if var < v:
+                x = y = a
+            if v < var:
+                lo = hi = b
+            self.cache[key] = self.node(
+                min(var, v), self.apply(x, lo, product), self.apply(y, hi, product)
+            )
+        return self.cache[key]
+
+
+def _signature(gates, wires, diagram):
+    bits = {wire: diagram.node(i, 0, 1) for i, wire in enumerate(reversed(wires))}
+    xor = diagram.apply
+
+    def multiply(x, y):
+        return diagram.apply(x, y, True)
+
     angles = defaultdict(Fraction)
+    # The phase exponent modulo four consists of two Boolean bits.
+    low, high = 0, 0
     rotated = {q[-1] for name, _, q in gates if name in ("ry", "U")}
     for name, params, operands in gates:
         *controls, target = operands
@@ -75,34 +136,53 @@ def _signature(gates, wires):
             # U(theta,0,0) = Ry(theta). Moving X past Ry reverses its
             # angle. Group rotations by the Boolean function that determines
             # the target bit immediately before each rotation.
-            angles[target, frozenset(bits[target])] += _angle(theta)
+            angles[target, bits[target]] += _angle(theta)
             continue
         assert params is None
         if name == "id":
             assert not controls
             continue
-        assert len(controls) == {"x": 0, "cx": 1, "ccx": 2}[name]
+        assert len(controls) == {"x": 0, "cx": 1, "ccx": 2, "rccx": 2}[name]
         # A rotated target must never act as a classical control.
         assert rotated.isdisjoint(controls)
-        product = {0}
+        product = 1
         for control in controls:
-            previous, product = product, set()
-            for left in previous:
-                for right in bits[control]:
-                    product ^= {left | right}
-        bits[target] ^= product
-    return bits, {key: value for key, value in angles.items() if value}
+            product = multiply(product, bits[control])
+        if name == "rccx":
+            # RCCX(a,b,t) contributes i^(a b) (-1)^(a t) before t ^= a b.
+            assert target not in rotated
+            high = xor(high, multiply(bits[controls[0]], bits[target]))
+            high = xor(high, multiply(low, product))
+            low = xor(low, product)
+        bits[target] = xor(bits[target], product)
+    return bits, low, high, {key: value for key, value in angles.items() if value}
 
 
 def _operator(gates, wires):
     # Only the small Hadamard blocks require a dense matrix.
     assert len(wires) <= 5
     ids = {wire: i for i, wire in enumerate(sorted(wires))}
-    source = HEADER + f"qubit[{len(wires)}] q;\n"
+    source = HEADER + RCCX + f"qubit[{len(wires)}] q;\n"
     for name, params, operands in gates:
         assert params is None
         source += name + " " + ",".join(f"q[{ids[q]}]" for q in operands) + ";\n"
     return Operator(loads(source))
+
+
+def _equivalent(a, b):
+    if a == b:
+        return True
+    wires = dict.fromkeys(
+        q
+        for _, _, operands in sorted(a + b, key=lambda g: -len(g[2]))
+        for q in operands
+    )
+    if any(name in ("h", "z") for name, _, _ in a + b):
+        return len(wires) <= 5 and _operator(a, wires).equiv(
+            _operator(b, wires), atol=1e-11, rtol=0
+        )
+    diagram = _Booleans()
+    return _signature(a, wires, diagram) == _signature(b, wires, diagram)
 
 
 def _compare(before, after):
@@ -110,19 +190,15 @@ def _compare(before, after):
         assert left == right
         if a == b:
             continue
-        # Strip the common prefix and suffix before allocating any matrices.
-        while a and b and a[-1] == b[-1]:
-            a.pop()
-            b.pop()
-        start = 0
-        while start < min(len(a), len(b)) and a[start] == b[start]:
-            start += 1
-        a, b = a[start:], b[start:]
-        wires = {q for _, _, operands in a + b for q in operands}
-        if any(name in ("h", "z") for name, _, _ in a + b):
-            assert _operator(a, wires).equiv(_operator(b, wires), atol=1e-11, rtol=0)
-        else:
-            assert _signature(a, wires) == _signature(b, wires)
+        # Matching stretches are candidate cut points only. Advance just
+        # when the entire preceding change is independently equivalent.
+        i = j = 0
+        for u, v, size in SequenceMatcher(
+            None, a, b, autojunk=False
+        ).get_matching_blocks():
+            if _equivalent(a[i:u], b[j:v]):
+                i, j = u + size, v + size
+        assert (i, j) == (len(a), len(b))
 
 
 def _check(source):
@@ -159,8 +235,8 @@ h q[1];
 """
     )
     result = _check(source)
-    # Ten native unitaries plus measurement and reset. No charge for rccx.
-    assert result.report.input.gates == 12
+    # Ten native unitaries, one exact custom gate, measurement and reset.
+    assert result.report.input.gates == 13
     assert "cx q[1]" not in result.qasm
     assert "z q[1];" in result.qasm
 
@@ -193,15 +269,17 @@ ry(270549120.0) q[18];
 ry(-270549120.0) q[18];
 """
     )
-    result = _check(source)
-    # Only the four CX gates count as two-qubit operations. A locally
-    # defined cu1 must not be counted or rewritten as a native CP.
-    assert result.report.input.two_qubit == 4
+    with pytest.warns(UserWarning, match="cu1"):
+        result = _check(source)
+    # Four CX operations and the internal controlled phase.
+    assert result.report.input.two_qubit == 5
     assert "U(" not in result.qasm and "id q" not in result.qasm
 
 
 def test_comparison_detects_wrong_controls_angles_and_boundaries():
     for prefix, suffix in [
+        ("rccx q[0],q[1],q[2];", "rccx q[1],q[0],q[2];"),
+        ("rccx q[0],q[1],q[2];", "ccx q[0],q[1],q[2];"),
         ("cx q[0],q[1];", "cx q[1],q[0];"),
         ("ccx q[0],q[1],q[2];", "cx q[1],q[2];"),
         ("ry(1.0) q[0];", "ry(-1.0) q[0];"),
@@ -221,3 +299,32 @@ if root := os.getenv("TZAP_QASM3_BENCHMARKS"):
     )
     def test_external_benchmark(path):
         _check(path.read_text(encoding="utf-8"))
+
+    @pytest.mark.parametrize(
+        "path", files, ids=[f"{p.parent.name}/{p.name}" for p in files]
+    )
+    def test_external_inlining(path):
+        source = path.read_text(encoding="utf-8")
+
+        # Expand the benchmark's specific nine-gate definition independently.
+        # This also checks that no qubit arguments have been interchanged.
+        def expand(m):
+            a, b, c = m.groups()
+            return f"h {c}; t {c}; cx {b},{c}; tdg {c}; cx {a},{c}; t {c}; cx {b},{c}; tdg {c}; h {c};"
+
+        def normalized(text):
+            text = "".join(text.split())
+            for denominator in (2, 4):
+                for sign in ("", "-"):
+                    text = text.replace(
+                        f"(({sign}1.0/{denominator}.0)*pi)", f"{sign}pi/{denominator}"
+                    )
+            return text
+
+        reference = re.sub(
+            r"rccx (q\[\d+\]), *(q\[\d+\]), *(q\[\d+\]);", expand, source
+        )
+        expected = tzap.optimize_qasm(reference, level="O3")
+        actual = tzap.optimize_qasm(source, level="O3", inline_custom_gates=True)
+        assert "rccx q[" not in actual.qasm
+        assert normalized(expected.qasm) == normalized(actual.qasm)

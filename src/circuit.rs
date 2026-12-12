@@ -38,10 +38,11 @@ pub enum GateKind {
     Crz,
     Ch,
     Cswap,
+    Custom,
 }
 
 impl GateKind {
-    pub const ALL: [GateKind; 27] = [
+    pub const ALL: [GateKind; 28] = [
         Self::H,
         Self::X,
         Self::Z,
@@ -69,6 +70,7 @@ impl GateKind {
         Self::Crz,
         Self::Ch,
         Self::Cswap,
+        Self::Custom,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -100,6 +102,7 @@ impl GateKind {
             Self::Crz => "crz",
             Self::Ch => "ch",
             Self::Cswap => "cswap",
+            Self::Custom => "custom",
         }
     }
 
@@ -185,12 +188,46 @@ impl fmt::Display for GateSet {
     }
 }
 
+/// A validated, fixed Clifford+T definition. Operands in the body are
+/// formal positions. Only the frontend constructs definitions, so bodies
+/// cannot contain cycles, classical operations or unbound parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomDefinition {
+    pub(crate) name: String,
+    pub(crate) arity: usize,
+    pub(crate) body: Vec<Gate>,
+}
+
+/// One invocation of an exact custom unitary on up to three wires.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomGate {
+    pub(crate) definition: std::sync::Arc<CustomDefinition>,
+    pub(crate) operands: [Qubit; 3],
+}
+
+impl CustomGate {
+    pub fn name(&self) -> &str {
+        &self.definition.name
+    }
+    pub fn operands(&self) -> &[Qubit] {
+        &self.operands[..self.definition.arity]
+    }
+    /// The literal definition, mapped from formal to actual qubits.
+    pub fn expand(&self) -> impl Iterator<Item = Gate> + '_ {
+        self.definition
+            .body
+            .iter()
+            .map(|g| g.map_qubits(|q| self.operands[q as usize]))
+    }
+}
+
 /// A single quantum (or classical `measure`/`reset`) operation.
 ///
 /// Variants are lowercase to mirror their QASM gate names.
 #[allow(non_camel_case_types)]
 #[derive(Clone, Debug)]
 pub enum Gate {
+    Custom(CustomGate),
     x(Qubit),
     h(Qubit),
     s(Qubit),
@@ -280,6 +317,7 @@ pub enum Gate {
 impl PartialEq for Gate {
     fn eq(&self, rhs: &Self) -> bool {
         match (self, rhs) {
+            (Self::Custom(a), Self::Custom(b)) => a == b,
             (Self::x(a), Self::x(b)) => a == b,
             (Self::h(a), Self::h(b)) => a == b,
             (Self::s(a), Self::s(b)) => a == b,
@@ -615,6 +653,13 @@ impl Gate {
     /// bits are untouched.
     pub fn map_qubits(&self, mut f: impl FnMut(Qubit) -> Qubit) -> Gate {
         match self {
+            Gate::Custom(c) => {
+                let mut call = c.clone();
+                for q in &mut call.operands[..c.definition.arity] {
+                    *q = f(*q);
+                }
+                Gate::Custom(call)
+            }
             Gate::x(q) => Gate::x(f(*q)),
             Gate::h(q) => Gate::h(f(*q)),
             Gate::s(q) => Gate::s(f(*q)),
@@ -783,6 +828,7 @@ impl GateKind {
             Gate::crz { .. } => Self::Crz,
             Gate::ch { .. } => Self::Ch,
             Gate::cswap { .. } => Self::Cswap,
+            Gate::Custom(_) => Self::Custom,
         }
     }
 }
@@ -790,6 +836,7 @@ impl GateKind {
 impl fmt::Display for Gate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Gate::Custom(c) => write!(f, "{} {:?}", c.name(), c.operands()),
             Gate::x(q) => write!(f, "x q{q}"),
             Gate::h(q) => write!(f, "h q{q}"),
             Gate::s(q) => write!(f, "s q{q}"),
@@ -939,6 +986,7 @@ mod gate_set_tests {
 /// malloc/free per gate, which dominated `pass::depth` before this existed.
 pub fn qubit_operands(gate: &Gate) -> (usize, [Qubit; 3]) {
     match gate {
+        Gate::Custom(c) => (c.definition.arity, c.operands),
         Gate::x(q)
         | Gate::h(q)
         | Gate::s(q)

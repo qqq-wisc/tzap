@@ -7,10 +7,10 @@
 mod phase_fold_dense;
 mod phase_fold_sparse;
 
-pub use phase_fold_dense::{bitvec_dimensions, phase_fold_dense, PhaseFoldDense};
-pub use phase_fold_sparse::{phase_fold_sparse, PhaseFoldSparse};
 pub use PhaseFoldDense as PhaseFoldBitVecExact;
 pub use PhaseFoldSparse as PhaseFoldGlobalExpr;
+pub use phase_fold_dense::{PhaseFoldDense, bitvec_dimensions, phase_fold_dense};
+pub use phase_fold_sparse::{PhaseFoldSparse, phase_fold_sparse};
 
 use crate::circuit::{Gate, Qubit};
 
@@ -31,6 +31,7 @@ fn is_region_barrier(gate: &Gate) -> bool {
             | Gate::cry { .. }
             | Gate::crz { .. }
             | Gate::ch { .. }
+            | Gate::Custom(_)
             | Gate::cswap { .. }
     )
 }

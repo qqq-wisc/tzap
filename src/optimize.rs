@@ -895,7 +895,10 @@ fn initialize_superopt(
     let cached = murm_is_cached(murm_config);
     observer.murm_load_start(cached, basis);
     let start = Instant::now();
-    let pass = SuperOpt::new(qubits, window_gates, murm_config)?;
+    let mut pass = SuperOpt::new(qubits, window_gates, murm_config)?;
+    if matches!(options.superopt_gates, SuperOptGates::Auto) {
+        pass = pass.with_custom_gates(murm_config);
+    }
     observer.murm_load_done(cached, basis, start.elapsed());
     Ok(pass.without_subcircuits().incremental())
 }
@@ -1236,7 +1239,12 @@ fn check_output_invariants(input: &Circuit, result: &Circuit, decomposed: GateSe
     }
     for kind in decomposed.iter() {
         assert!(
-            !output_gates.contains(kind),
+            !output_gates.contains(kind)
+                || result
+                    .gates()
+                    .iter()
+                    .filter(|g| g.kind() == kind)
+                    .all(|g| g.angle().is_some_and(crate::angle::Angle::has_symbols)),
             "BUG: output contains {} gates after their requested decomposition",
             kind.name()
         );

@@ -807,9 +807,22 @@ fn run_program(
     if run.to_pbc || run.visualize_pbc.is_some() {
         ui.abort("Error: PBC output and visualization are unavailable for OpenQASM 3 programs");
     }
-    let program = tzap::qasm3::parse(source)
+    let base = if run.reads_stdin() {
+        std::path::Path::new(".")
+    } else {
+        std::path::Path::new(&run.input_path)
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+    };
+    run.include_paths.insert(0, base.to_owned());
+    let resolved = tzap::qasm3::resolve_includes(source, &run.include_paths)
+        .unwrap_or_else(|e| ui.abort(&format!("Error parsing {}: {e}", run.input_path)));
+    let program = tzap::qasm3::parse_with_options(&resolved, run.inline_custom_gates)
         .unwrap_or_else(|e| ui.abort(&format!("Error parsing {}: {e}", run.input_path)));
     let parse_seconds = parse_start.elapsed().as_secs_f64();
+    for warning in program.warnings() {
+        eprintln!("warning: {warning}");
+    }
     let regions = program.regions().len();
     let qubits = (!program.has_unresolved_widths()).then(|| program.num_qubits());
     ui.finish_inline(&format!("  Parsed OpenQASM 3 in {parse_seconds:.3}s"));

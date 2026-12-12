@@ -1,4 +1,4 @@
-//! Only closed, side-effect-free expressions enter a pass. In particular,
+//! Only side-effect-free expressions enter a pass. Treat runtime names as symbols and
 //! never evaluate a cast, mutable variable or function call speculatively.
 use crate::angle::{Angle, AngleContext};
 use num_rational::BigRational;
@@ -10,6 +10,9 @@ use std::{
 
 #[derive(Clone)]
 pub(super) enum Value {
+    // Only angle values permit exact modular arithmetic. None denotes
+    // floating point, Some(0) the target's default angle precision.
+    Symbolic(Angle, Option<u32>),
     Int(i64, Option<IntType>),
     // Retain the source-order binary64 value separately from the exact
     // expression. Reconstructing it after simplification loses cancellation.
@@ -120,10 +123,24 @@ impl Value {
     pub fn angle(&self) -> Option<Angle> {
         match self {
             Self::Int(i, _) => Angle::rational(*i, 1).ok(),
-            Self::Real(a, ..) => Some(a.clone()),
+            Self::Real(a, ..) | Self::Symbolic(a, _) => Some(a.clone()),
             Self::Fixed { bits, ticks } => AngleContext::default()
                 .big_pi_fraction((*ticks).into(), (1u64 << (bits - 1)).into())
                 .ok(),
+        }
+    }
+
+    // Gate formals are continuous, so an integer actual must not cause
+    // integer division inside a gate definition.
+    pub(super) fn into_parameter(self) -> Option<Self> {
+        match self {
+            Self::Int(n, _) => Self::real(self.angle()?, Precision::Exact, n as f64),
+            Self::Fixed { bits, ticks } => Self::real(
+                self.angle()?,
+                Precision::Exact,
+                (ticks as f64) * PI / ((1u64 << (bits - 1)) as f64),
+            ),
+            value => Some(value),
         }
     }
 
@@ -131,7 +148,7 @@ impl Value {
         match self {
             Self::Real(_, _, x) => Some(*x),
             Self::Int(i, _) => Some(*i as f64),
-            Self::Fixed { .. } => None,
+            Self::Fixed { .. } | Self::Symbolic(..) => None,
         }
     }
 
@@ -140,7 +157,7 @@ impl Value {
     // would permit arbitrarily large phase changes for large arguments.
     pub fn gate_angle(&self) -> Option<Angle> {
         let a = self.angle()?;
-        if matches!(self, Self::Fixed { .. }) {
+        if matches!(self, Self::Fixed { .. } | Self::Symbolic(..)) {
             return Some(a);
         }
         let (p, q) = a.affine_coefficients()?;
@@ -166,6 +183,7 @@ impl Value {
 
     fn negate(self) -> Option<Self> {
         match self {
+            Self::Symbolic(a, width) => Some(Self::Symbolic(a.checked_neg().ok()?, width)),
             Self::Fixed { bits, ticks } => Some(Self::fixed(bits, ticks.wrapping_neg())),
             Self::Int(n, ty) => Self::checked(n.checked_neg()?, ty),
             Self::Real(a, p, x) => Some(Self::Real(AngleContext::default().neg(&a).ok()?, p, -x)),
@@ -185,6 +203,30 @@ impl Value {
 
     fn binary(self, op: &str, b: Self) -> Option<Self> {
         match (&self, &b) {
+            (Self::Symbolic(..), _) | (_, Self::Symbolic(..)) => {
+                // Avoid reassociation of floats and implicit width conversions.
+                let mut ctx = AngleContext::default();
+                let (result, width) = match (&self, op, &b) {
+                    (Self::Symbolic(x, Some(w)), "+" | "-", Self::Symbolic(y, Some(v)))
+                        if w == v =>
+                    {
+                        (
+                            if op == "+" {
+                                ctx.add(x, y)
+                            } else {
+                                ctx.sub(x, y)
+                            },
+                            *w,
+                        )
+                    }
+                    (Self::Symbolic(x, Some(w)), "*", Self::Int(n, None))
+                    | (Self::Int(n, None), "*", Self::Symbolic(x, Some(w))) => {
+                        (ctx.mul(x, &Angle::rational(*n, 1).ok()?), *w)
+                    }
+                    _ => return None,
+                };
+                return Some(Self::Symbolic(result.ok()?, Some(width)));
+            }
             (Self::Int(x, left), Self::Int(y, right)) => {
                 // Integer promotions depend on the target's native int.
                 // Fold only when neither conversion nor arithmetic needs
@@ -300,6 +342,22 @@ impl<'a> Constants<'a> {
         self.0.insert(name, value);
     }
 
+    pub fn closed(&self) -> Self {
+        let mut values = self.clone();
+        values.0.retain(|_, v| !matches!(v, Value::Symbolic(..)));
+        values
+    }
+
+    pub fn angle_widths(&self) -> HashMap<String, u32> {
+        self.0
+            .iter()
+            .filter_map(|(&name, value)| match value {
+                Value::Symbolic(_, Some(w)) => Some((name.to_owned(), *w)),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn has_builtin_pi(&self) -> bool {
         matches!(self.0.get("pi"), Some(Value::Real(_, Precision::Exact, _)))
     }
@@ -346,6 +404,24 @@ pub(super) fn integer(s: &str, env: &Constants<'_>) -> Option<i64> {
         Value::Int(n, _) => Some(n),
         _ => None,
     }
+}
+
+pub(super) fn symbol(ty: &str, name: &str, env: &Constants<'_>) -> Option<Value> {
+    let width = if ty.starts_with("float") {
+        None
+    } else {
+        let suffix = ty.strip_prefix("angle")?.trim();
+        Some(if suffix.is_empty() {
+            0
+        } else {
+            let bits = integer(suffix.strip_prefix('[')?.strip_suffix(']')?, env)?;
+            u32::try_from(bits).ok().filter(|&n| n > 0)?
+        })
+    };
+    Some(Value::Symbolic(
+        AngleContext::default().symbol(name).ok()?,
+        width,
+    ))
 }
 
 pub(super) fn bind(ty: &str, s: &str, env: &Constants<'_>) -> Option<Value> {

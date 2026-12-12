@@ -40,6 +40,7 @@ enum Storage {
 pub(super) struct Scope<'a> {
     pub constants: Constants<'a>,
     pub custom: HashSet<&'a str>,
+    pub definitions: HashMap<&'a str, Arc<super::custom::Template<'a>>>,
     pub standard: bool,
     pub in_subroutine: bool,
     registers: HashMap<&'a str, Register<'a>>,
@@ -55,8 +56,9 @@ impl<'a> Scope<'a> {
     // storage, including qubit registers, must be passed explicitly.
     pub fn subroutine(&self) -> Self {
         Self {
-            constants: self.constants.clone(),
+            constants: self.constants.closed(),
             custom: self.custom.clone(),
+            definitions: self.definitions.clone(),
             standard: self.standard,
             in_subroutine: true,
             // Not every constant can be evaluated (e.g. bit strings).
@@ -70,14 +72,23 @@ impl<'a> Scope<'a> {
         }
     }
 
+    pub fn gate_environment(&self) -> Self {
+        Self {
+            constants: self.constants.closed(),
+            standard: self.standard,
+            ..Self::default()
+        }
+    }
+
     fn shadow(&mut self, name: &'a str, kind: Storage) {
+        self.definitions.remove(name);
         self.registers.remove(name);
         self.loops.remove(name);
         self.constants.remove(name);
         self.storage.insert(name, kind);
         // A pass might synthesize a gate whose spelling is hidden in
         // this scope, even though the input never called that gate.
-        if crate::qasm::Native::lookup(name).is_some() {
+        if super::custom::is_internal(name) {
             self.custom.insert(name);
         }
     }
@@ -107,6 +118,9 @@ impl<'a> Scope<'a> {
                 Storage::Classical
             },
         );
+        if let Some(symbol) = value::symbol(d.ty, d.name, &self.constants) {
+            self.constants.insert(d.name, symbol);
+        }
         if !quantum && !matches!(d.ty, "bit" | "creg") {
             return Ok(0);
         }

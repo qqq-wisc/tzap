@@ -76,6 +76,8 @@ def optimize_qasm(
     decompose_rz: bool = False,
     decompose_cz: bool = False,
     decompose_ccx: bool = False,
+    inline_custom_gates: bool = False,
+    include_paths: list[str] | None = None,
     rz_epsilon: float = 1e-10,
     parallel: bool = False,
     superopt_qubits: int | None = None,
@@ -97,7 +99,9 @@ def optimize_qasm(
 
     OpenQASM 3 preserves control flow and applies passes to resolved gate
     sequences within basic blocks. Counts sum native operations statically.
-    Custom gate bodies, runtime operations, and timing constraints stay in
+    Supply include_paths to enable local OpenQASM 3 files. Includes are
+    expanded into the result. Use inline_custom_gates to expand eligible
+    calls before optimization. Calibration and timing boundaries stay in
     the source. Synthesis bounds apply per execution of a gate.
 
     OpenQASM 2 output uses only original ``qelib1.inc`` names: P and CP are
@@ -118,6 +122,8 @@ def optimize_qasm(
         decompose_rz=decompose_rz,
         decompose_cz=decompose_cz,
         decompose_ccx=decompose_ccx,
+        inline_custom_gates=inline_custom_gates,
+        include_paths=include_paths,
         rz_epsilon=rz_epsilon,
         parallel=parallel,
         superopt_qubits=superopt_qubits,
