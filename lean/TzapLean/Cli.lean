@@ -1,4 +1,4 @@
-import TzapLean.Optimize
+import TzapLean.ProgramIO
 
 /-!
 # Command-line Interface
@@ -25,6 +25,8 @@ structure Opts where
   inputPath : String
   /-- Output QASM path, if requested. -/
   outputPath : Option String := none
+  includePaths : Array String := #[]
+  inlineCustomGates : Bool := false
   /-- What to run. -/
   options : Options := {}
 deriving Inhabited
@@ -86,11 +88,13 @@ def printHelp : IO Unit := do
   IO.println "  PhaseFoldRand has a proved failure bound for uniform 128-bit tags."
   IO.println ""
   IO.println "  \x1b[1;33mARGS\x1b[0m"
-  IO.println "    \x1b[1m<input.qasm>\x1b[0m     Input OpenQASM 2.0 file"
+  IO.println "    \x1b[1m<input.qasm>\x1b[0m     Input OpenQASM 2 or 3 file"
   IO.println "    \x1b[1m[output.qasm]\x1b[0m    Output file (no output if omitted)"
   IO.println ""
   IO.println "  \x1b[1;33mOPTIONS\x1b[0m"
   IO.println "    \x1b[1m-o\x1b[0m <file>        Write output to <file>"
+  IO.println "    -I, --include-path <dir>  Add a trusted include directory (repeatable)"
+  IO.println "    --inline-custom-gates     Expand supported OpenQASM 3 gate calls"
   IO.println "    \x1b[1m--passes\x1b[0m <list>  Run these passes in order, overriding the default pipeline"
   IO.println "                     (see PASSES)"
   IO.println "    \x1b[1m--fixpoint\x1b[0m       Repeat the pipeline until gate count stops decreasing"
@@ -120,6 +124,8 @@ partial def parseArgs (args : List String) : IO Opts := do
   let mut inputPath : Option String := none
   let mut outputPath : Option String := none
   let mut passes : Option (List PassName) := none
+  let mut includePaths := #[]
+  let mut inlineCustomGates := false
   let mut fixpoint := false
   let mut level : Option Level := none
   let mut seed : Option Nat := none
@@ -137,6 +143,11 @@ partial def parseArgs (args : List String) : IO Opts := do
     | "--help" | "-h" => printHelp; IO.Process.exit 0
     | "--version" | "-v" => IO.println "tzap-lean 0.1.0"; IO.Process.exit 0
     | "--fixpoint" => fixpoint := true
+    | "--inline-custom-gates" => inlineCustomGates := true
+    | "-I" | "--include-path" =>
+        i := i + 1
+        let some path := args[i]? | argError s!"{arg} requires an include directory"
+        includePaths := includePaths.push path
     | "--verbose" => verbose := true
     | "--decompose-ccx" => decomposeCcx := true
     | "--decompose-cz" => decomposeCz := true
@@ -181,7 +192,9 @@ partial def parseArgs (args : List String) : IO Opts := do
         i := i + 1
         soEntries := some (← parseUsize args i "--superopt-murm-entries")
     | _ =>
-        if let some reason := unsupportedFlag arg then
+        if arg.startsWith "-I" && arg.length > 2 then
+          includePaths := includePaths.push (arg.drop 2).toString
+        else if let some reason := unsupportedFlag arg then
           argError reason
         else if arg.startsWith "-" then
           argError s!"unknown flag '{arg}'. Run `tzap-lean --help` for the list of valid options"
@@ -200,7 +213,7 @@ partial def parseArgs (args : List String) : IO Opts := do
     argError "-O1, -O2 and -O3 cannot be combined with --passes or --fixpoint"
   if passes.isSome && (decomposeCcx || decomposeCz) then
     argError "--passes cannot be combined with --decompose-ccx or --decompose-cz"
-  return { inputPath := inPath, outputPath,
+  return { inputPath := inPath, outputPath, includePaths, inlineCustomGates,
            options := { level := level.getD .O3, passes, fixpoint, seed, verbose,
                         superopt := ⟨soQubits, soWindow, soEntries⟩,
                         superoptGates, decomposeCcx, decomposeCz } }
@@ -212,34 +225,14 @@ def resultRow (label : String) (before after : Nat) : String :=
   let pad := String.ofList (List.replicate (8 - min 8 label.length) ' ')
   s!"    {label}{pad}  {fmtNum before} → {fmtNum after}  ({fmtPct before after}% reduction)"
 
-/-- Read and parse the input, exiting with Rust's message shape on failure. -/
-def readCircuit (verbose : Bool) (path : String) : IO RawCircuit := do
-  let t0 ← IO.monoNanosNow
-  let source ← try IO.FS.readFile path
-    catch e => do
-      IO.eprintln s!"\nError reading {path}: {e}"
-      IO.Process.exit 1
-  match Qasm.parse source with
-  | .error e => do
-      IO.eprintln s!"\nError parsing {path}: {e}"
-      IO.Process.exit 1
-  | .ok c => do
-      force fun _ => c.gates.length + c.numQubits
-      let t1 ← IO.monoNanosNow
-      if verbose then
-        IO.eprintln s!"  Parsed {path} in {fmtSecs (t1 - t0)}s"
-        IO.eprintln s!"\t└─ {fmtNum c.numQubits} qubits · {fmtNum c.gates.length} gates"
-        IO.eprintln s!"\t   └─ Circuit gates: {c.gateSet}"
-        IO.eprintln ""
-      return c
-
 /-- The entry point. -/
 def main (argv : List String) : IO UInt32 := do
   let t0 ← IO.monoNanosNow
   let opts ← parseArgs argv
   if opts.options.verbose then IO.eprintln "\x1b[1m⚡️ tzap-lean\x1b[0m"
-  let circuit ← readCircuit opts.options.verbose opts.inputPath
-  let (result, report) ← optimize circuit opts.options
+  let (source, report) ← try
+      Program.optimizeFile opts.inputPath opts.includePaths opts.inlineCustomGates opts.options
+    catch e => argError s!"{opts.inputPath}: {e}"
   let t1 ← IO.monoNanosNow
   IO.eprintln s!"  \x1b[1mResult\x1b[0m  ({fmtSecs (t1 - t0)}s)"
   IO.eprintln (resultRow "Gates" report.baseline.gates report.output.gates)
@@ -253,9 +246,6 @@ def main (argv : List String) : IO UInt32 := do
   | none => pure ()
   | some p => do
       try
-        let source ← match Qasm.serializeChecked result with
-          | .ok source => pure source
-          | .error e => throw (IO.userError e)
         IO.FS.writeFile p source
         IO.eprintln s!"  wrote {p}"
       catch e => do

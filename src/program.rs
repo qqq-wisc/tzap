@@ -151,6 +151,43 @@ impl<'a> Program<'a> {
         options: &Options,
         observer: &dyn Observer,
     ) -> Result<Output, optimize::Error> {
+        self.transform(|c| {
+            optimize::optimize_with(c, options, observer).map(|(out, r)| (out, r.numerical))
+        })
+    }
+
+    /// Run an external circuit transformation (for example, the Lean backend)
+    /// with the same lexical boundaries and scope checks as the native driver.
+    /// The callback is responsible for equivalence and must keep wire labels.
+    pub fn rewrite_regions(
+        &self,
+        mut rewrite: impl FnMut(&Circuit) -> Result<Circuit, String>,
+    ) -> Result<Output, String> {
+        let mut result = self.transform(|c| {
+            let out = rewrite(c)?;
+            if out.num_qubits != c.num_qubits
+                || out.num_cbits != 0
+                || out.gates().iter().any(|g| {
+                    matches!(
+                        g,
+                        crate::circuit::Gate::measure { .. } | crate::circuit::Gate::reset(_)
+                    ) || crate::circuit::qubits_of(g)
+                        .iter()
+                        .any(|&q| q as usize >= c.num_qubits)
+                })
+            {
+                return Err(String::from("invalid region returned by backend"));
+            }
+            Ok((out, NumericalReport::default()))
+        })?;
+        result.report.numerical.certified_error_bound = None;
+        Ok(result)
+    }
+
+    fn transform<E>(
+        &self,
+        mut rewrite: impl FnMut(&Circuit) -> Result<(Circuit, NumericalReport), E>,
+    ) -> Result<Output, E> {
         let mut input = self.fixed;
         let mut output = self.fixed;
         let mut numerical = NumericalReport {
@@ -170,7 +207,7 @@ impl<'a> Program<'a> {
         };
         for r in &self.regions {
             write_edits(r.spans[0].start, &mut text, &mut cursor);
-            let (result, report) = optimize::optimize_with(&r.circuit, options, observer)?;
+            let (result, report) = rewrite(&r.circuit)?;
             accumulate(&mut input, &r.circuit);
             // Commit a rewrite only if every new statement can be expressed
             // with the names and numeric literals available in this scope.
@@ -179,7 +216,7 @@ impl<'a> Program<'a> {
                 || r.replace(self.source, &mut cursor, &result, &mut text)
                     .is_some()
             {
-                merge(&mut numerical, report.numerical);
+                merge(&mut numerical, report);
                 &result
             } else {
                 text.truncate(checkpoint);

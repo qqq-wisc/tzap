@@ -54,12 +54,11 @@ def render (r : Except String RawCircuit) : String :=
 #guard render (parse "qreg q[1];\nh q[0]; // trailing") == "1q 0c [h q0]"
 #guard render (parse "qreg q[1];\n/* skip\nme */\nh q[0];") == "1q 0c [h q0]"
 #guard render (parse "qreg q[1]; h q[0]; t q[0];") == "1q 0c [h q0, t q0]"
-#guard render (parse "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\nbarrier q;\nh q[0];")
-  == "1q 0c [h q0]"
+#guard (parse "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\nbarrier q;\nh q[0];").isOk == false
 
 /-! ## Errors
 
-Each message is the Rust one, with `rz` the single deliberate difference. -/
+Check diagnostics at the flat adapter boundary. -/
 
 #guard render (parse "qreg q[1];\nfoo q[0];") == "ERR line 2: unsupported: foo q[0]"
 #guard render (parse "qreg q[1];\nh q[0];\nqreg r[1];") == "ERR line 3: qreg declaration after gate"
@@ -71,8 +70,8 @@ Each message is the Rust one, with `rz` the single deliberate difference. -/
   == "ERR line 3: measure operand size mismatch (2 qubits, 1 cbits)"
 #guard render (parse "qreg q[1];\ncreg c[1];\nmeasure q[0] c[0];")
   == "ERR line 3: measure missing '->' (got 'q[0] c[0]')"
--- `rz` is rejected rather than silently dropped.
-#guard (parse "qreg q[1];\nrz(pi/4) q[0];").isOk == false
+-- The flat representation is exact in multiples of π.
+#guard (parse "qreg q[1];\nrz(pi/4) q[0];").isOk
 
 /-! ## Serializing -/
 
@@ -114,9 +113,9 @@ def parseAccepts (src : String) : Bool := (parse src).toOption.isSome
 #guard (PassName.parse "SuperOpt").isSome
 #guard (PassName.parse "DecomposeRz").isNone
 #guard (PassName.parse "nonsense").isNone
-#guard PassName.all.length == 6
+#guard PassName.all.length == 7
 #guard tagBits == 128
--- Phase folding is probabilistically bounded; the other executable passes are unconditional.
+-- PhaseFoldRand is probabilistically bounded; the other executable passes are unconditional.
 #guard (PassName.all.filter (fun p => !p.2.1.verified)).map (·.1) == ["PhaseFoldRand"]
 -- `O1` is the only level that skips the MURM.
 #guard !Level.O1.usesSuperOpt
@@ -126,7 +125,7 @@ def parseAccepts (src : String) : Bool := (parse src).toOption.isSome
 #guard Level.O3.maxRounds == none
 -- `CnotMin` leads the superoptimizing sweep.
 #guard Level.O3.pipeline.head? == some PassName.CnotMin
-#guard Level.O1.pipeline == [PassName.CancelGates, PassName.PhaseFoldRand]
+#guard Level.O1.pipeline == [PassName.CancelGates, PassName.PhaseFoldRand, PassName.PhaseFoldPauli]
 
 /-! ## Checked serialization -/
 
@@ -134,10 +133,8 @@ def parseAccepts (src : String) : Bool := (parse src).toOption.isSome
   | .ok _ => true
   | .error _ => false)
 
--- This build deliberately cannot parse `rz`, so the checked writer fails closed.
-#guard (match Qasm.serializeChecked (RawCircuit.ofGates 1 0 [.rz (1/3) 0]) with
-  | .ok _ => false
-  | .error _ => true)
+#guard (Qasm.serializeChecked (RawCircuit.ofGates 1 0 [.rz (1/3) 0, .rz (-4/7) 0])).isOk
+#guard (parse "qreg q[1]; rz(pi/0) q[0];").isOk == false
 
 /-! ## Metrics and formatting -/
 

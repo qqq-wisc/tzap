@@ -12,7 +12,7 @@ A port of the parts of `src/optimize.rs` this development can support: the optim
 levels, the pass names selectable by `--passes`, the fixpoint loop, and the metrics the CLI
 reports.
 
-The deterministic passes are `Pass`es and carry unconditional proofs. Phase folding is
+The deterministic passes are `Pass`es and carry unconditional proofs. Randomized phase folding is
 executed with fresh 128-bit tags, like Rust, and is modelled by `RandPass`: its probability of
 failure is machine-checked under ideal independent uniform sampling. `ExecutableRandPass`
 keeps the OS entropy boundary explicit; no theorem here claims that the platform RNG itself is
@@ -95,6 +95,8 @@ inductive PassName where
   | SuperOpt
   /-- Randomized nonlinear phase folding with fresh 128-bit field tags. -/
   | PhaseFoldRand
+  /-- Deterministic folding with a signed matrix certificate. -/
+  | PhaseFoldPauli
 deriving Repr, DecidableEq, Inhabited
 
 namespace PassName
@@ -111,6 +113,7 @@ def all : List (String × PassName × String) :=
      "Re-synthesize CNOT-dihedral blocks to cut CNOT count"),
     ("SuperOpt", .SuperOpt,
      "Peephole superoptimization against an exact MURM"),
+    ("PhaseFoldPauli", .PhaseFoldPauli, "Merge rotations by exact signed Pauli transport"),
     ("PhaseFoldRand", .PhaseFoldRand,
      "Merge rotations on the same phase polynomial (randomized 128-bit tags)") ]
 
@@ -121,7 +124,7 @@ def parse (s : String) : Option PassName :=
 /-- Every pass name, comma-separated — for error messages. -/
 def allNames : String := String.intercalate ", " (all.map (·.1))
 
-/-- Whether a pass has an unconditional proof for every run. Phase folding instead carries
+/-- Whether a pass has an unconditional proof for every run. PhaseFoldRand carries
 a proved failure-probability bound. -/
 def verified : PassName → Bool
   | .PhaseFoldRand => false
@@ -246,8 +249,8 @@ uniform draws. -/
 /-- Tag width for phase folding, matching Rust's `u128` fingerprints. -/
 def tagBits : Nat := 128
 
-/-- **The verified object a pass name denotes.** The three deterministic passes enter at
-error `0` with a one-point seed; phase folding is the one that consumes randomness. -/
+/-- **The verified object a pass name denotes.** The deterministic passes enter at
+error `0` with a one-point seed; only PhaseFoldRand consumes randomness. -/
 noncomputable def passOf (cfg : SuperOptConfig) (murm : Murm) : PassName → RandPass
   | .DecomposeToffoli => DecomposeToffoliR
   | .DecomposeCz => DecomposeCzR
@@ -255,6 +258,7 @@ noncomputable def passOf (cfg : SuperOptConfig) (murm : Murm) : PassName → Ran
   | .CnotMin => CnotMinR
   | .SuperOpt => SuperOptR cfg murm
   | .PhaseFoldRand => PhaseFoldRand
+  | .PhaseFoldPauli => PhaseFoldPauliR
 
 /-- The idealized pipeline applies the nonlinear transformation to its sampled circuit. -/
 theorem passOf_phaseFoldRand_run (cfg : SuperOptConfig) (murm : Murm)
@@ -268,8 +272,8 @@ theorem passOf_phaseFoldRand_run (cfg : SuperOptConfig) (murm : Murm)
 `CnotMin` leads the sweep: it re-synthesizes whole CNOT-dihedral blocks, reshaping the circuit
 far more than the peephole rewriter does, and the passes after it work on the result. -/
 def Level.pipeline : Level → List PassName
-  | .O1 => [.CancelGates, .PhaseFoldRand]
-  | _ => [.CnotMin, .CancelGates, .SuperOpt, .PhaseFoldRand]
+  | .O1 => [.CancelGates, .PhaseFoldRand, .PhaseFoldPauli]
+  | _ => [.CnotMin, .CancelGates, .SuperOpt, .PhaseFoldRand, .PhaseFoldPauli]
 
 /-- One round of the idealized randomized pipeline, in executable pass order. -/
 noncomputable def tzapRound (cfg : SuperOptConfig) (murm : Murm) (names : List PassName) :
@@ -354,6 +358,7 @@ def executableStep (cfg : SuperOptConfig) (murm : Murm) : PassName → Executabl
   | .CnotMin => ExecutableRandPass.ofPass CnotMin
   | .SuperOpt => ExecutableRandPass.ofPass (SuperOpt cfg murm)
   | .PhaseFoldRand => PhaseFoldRandExec
+  | .PhaseFoldPauli => ExecutableRandPass.ofPass PhaseFoldPauli
 
 /-- Execution draws a sample, then applies the very same pure nonlinear pass as the
 probability model. The theorem does not assert that OS bytes are uniformly distributed. -/
