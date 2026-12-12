@@ -12,7 +12,7 @@
 
 [**Installation**](#installation) · [**Using tzap**](#running-tzap) &nbsp;**|**&nbsp;  [Qiskit integration](https://github.com/qqq-wisc/tzap/blob/main/docs/qiskit.md) · [PennyLane integration](https://github.com/qqq-wisc/tzap/blob/main/docs/pennylane.md)
 
-A super fast, Rust-based optimizer for large Clifford+T/Rz circuits, with
+A super fast, Rust-based optimizer for quantum circuits, with
 optional conversion to optimized Pauli-based computation (PBC) circuits.
 - tzap is state-of-the-art in *speed*, *scalability*, and *gate-count reduction*.
 - tzap **minimizes T-count** with a new linear-time phase folding algorithm, based on [this paper](https://arxiv.org/abs/2605.13929).
@@ -135,52 +135,7 @@ See the [PBC guide](docs/pbc.md) for the format, options, and examples.
 
 ## Circuit support
 
-### OpenQASM 3.1 and 3.0
-
-The CLI and Python `tzap.optimize_qasm` accept OpenQASM 3 programs and return
-the same language version. In Rust, use [`tzap::qasm3::parse`](docs/API.md#openqasm-3-programs).
-For example, running `tzap in.qasm -O1 -o out.qasm` on this program cancels
-the two Hadamards only in the first arm and folds the two T gates in the other.
-
-```qasm
-OPENQASM 3.1;
-include "stdgates.inc";
-qubit[2] q;
-bit flag = measure q[0];
-if (flag) {
-    h q[1];
-    h q[1];
-} else {
-    t q[1];
-    t q[1];
-}
-```
-
-Each pass operates on straight-line runs of resolved gates within one basic
-block. Control flow, classical computation, measurement destinations, resets,
-barriers, and timing constraints stay in place. Native gates such as `swap`,
-`sx`, `crx`, and `cswap` stay native. Both phase passes can fold symbolic
-rotations. SuperOpt can use small exact custom gates such as `rccx`.
-
-The CLI resolves trusted includes relative to the input. Add directories with
-`-I ./gates`. Use `--inline-custom-gates` to expand eligible calls before the
-passes run. Python accepts `include_paths=["./gates"]` and
-`inline_custom_gates=True`. A conflicting gate definition produces a warning
-and the internal definition takes precedence. The
-[program API](docs/API.md#openqasm-3-programs) describes the optimization
-boundaries, numerical assumptions, and static metrics. The
-[OpenQASM 3.1 guide](docs/openqasm3.md) traces a measurement and its branches
-through the optimizer. PBC requires an eligible flat OpenQASM 2 circuit.
-
-### OpenQASM 2.0
-
-tzap accepts classical equality guards, measurements, resets, barriers,
-`opaque` declarations, custom gates, nested includes and the original
-`qelib1.inc` library. O3 can combine adjacent unitary operations that
-read the same guard. Each output operation keeps that guard.
-
-See the [OpenQASM 2.0 guide](docs/openqasm2.md) for an example with
-measurement feedback, gate handling, include paths and integration tests.
+tzap supports OpenQASM 2 and 3.
 
 ## Correctness
 
