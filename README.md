@@ -6,6 +6,7 @@
 ![Rust](https://img.shields.io/badge/Rust-000000?logo=rust&logoColor=white)
 ![Lean 4](https://img.shields.io/badge/Lean_4-black?logo=lean&logoColor=white)
 ![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue)
+
 [![arXiv](https://img.shields.io/badge/arXiv-2605.13929-b31b1b.svg)](https://arxiv.org/abs/2605.13929)
 [![arXiv](https://img.shields.io/badge/arXiv-2612.11797-b31b1b.svg)](https://arxiv.org/abs/2612.11797)
 [![arXiv](https://img.shields.io/badge/arXiv-2612.08014-b31b1b.svg)](https://arxiv.org/abs/2612.08014)
