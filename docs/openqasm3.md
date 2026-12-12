@@ -214,6 +214,38 @@ For example, a full turn about Z adds a phase of −1 to the target state.
 With a control, that sign applies to only one control state.
 The frontend keeps the controlled rotation distinct and avoids phase-losing expansions under a control.
 
+### What the passes see
+
+[`Circuit`](../src/circuit.rs) is a struct. Its gate list contains values of the `Gate` enum.
+`GateKind` identifies the operation without its operands.
+The [name table](../src/qasm/definitions.rs) maps input spellings to operations.
+For example, `cx` and `CX` both produce `Gate::cnot`. A resolved `cry` produces one
+`Gate::cry` with its angle and both qubits. A pass can keep that gate intact.
+
+The [OpenQASM 3 frontend](../src/qasm3/lower.rs) checks local definitions and calibrations
+before it uses the name table. Consider this fragment from a circuit with a user-defined
+relative-phase Toffoli gate named `rccx`.
+
+```qasm
+cx q[0], q[1];
+rccx q[0], q[1], q[2];
+cx q[0], q[1];
+cx q[1], q[2];
+cx q[1], q[2];
+```
+
+The first `cx` goes into one circuit. The call to `rccx` ends that circuit.
+The last three gates go into a second circuit. O3 can remove the final pair.
+The two calls to `cx q[0], q[1]` stay on their respective sides of `rccx`.
+Replacing `rccx` with `ccx` could change relative phases even if both gates have the same truth table.
+
+The same rule applies when a local definition uses a familiar name.
+For example, the shared name table accepts `cu1` as a spelling of controlled phase.
+A local `gate cu1(p0) a, b { ... }` takes precedence. The writer keeps its definition
+and each call. Static native gate counts exclude these calls and the gates in their definitions.
+Use these counts to compare the work exposed to the passes. They do not give the cost of
+executing the full program.
+
 ## Timing, calibrations, and output
 
 The frontend preserves delays, timed calls, boxes, annotations, pragmas, and calibration bodies.
@@ -274,3 +306,21 @@ cargo test --lib qasm3::
 cargo test --test openqasm3 --test qasm3_grammar --test qasm3_blocks --test qasm_versions --test qasm3_o3
 uv run --extra test python -m pytest tests/python/test_python_cli.py tests/python/test_openqasm3.py tests/python/test_qasm3_*.py
 ```
+
+### Run the paired OpenQASM 3.0 benchmarks
+
+The [benchmark tests](../tests/python/test_qasm3_benchmarks.py) include small examples of
+the `mbu` and `reqomp` circuits. To include the full collection, set the path to the
+directory that contains the circuit families.
+
+```sh
+TZAP_QASM3_BENCHMARKS="$HOME/Downloads/benchmark-circuits" \
+  uv run --extra test python -m pytest -q tests/python/test_qasm3_benchmarks.py
+```
+
+The tests read each `*/*.qasm3` file, run O3, parse the output independently and run O3 again.
+They check that the second run leaves the output unchanged.
+They compare the custom calls, classical statements and control boundaries in order.
+For the changed gate sequences, they use Boolean polynomials for reversible operations,
+exact rational coefficients for Y rotations, and small matrices for Hadamard blocks.
+This comparison assumes the collection's one-instruction-per-line format and gate set.
