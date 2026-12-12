@@ -162,7 +162,9 @@ barriers, and timing constraints stay in place. Native gates such as `swap`,
 `sx`, `crx`, and `cswap` stay native. Runtime-dependent and custom calls
 can remain unchanged, including when requesting decomposition. The
 [program API](docs/API.md#openqasm-3-programs) describes the optimization
-boundaries, numerical assumptions, and static metrics. PBC requires OpenQASM 2.
+boundaries, numerical assumptions, and static metrics. The
+[OpenQASM 3.1 guide](docs/openqasm3.md) traces a measurement and its branches
+through the optimizer. PBC requires OpenQASM 2.
 
 ### OpenQASM 2.0
 
