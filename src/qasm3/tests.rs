@@ -180,3 +180,5 @@ fn fixed_width_constants_wrap_and_truncate_before_gate_binding() {
         assert_eq!(gate.angle().unwrap(), &Angle::pi_fraction(n, 8).unwrap());
     }
 }
+
+mod upstream;

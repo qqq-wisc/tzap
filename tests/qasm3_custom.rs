@@ -232,3 +232,56 @@ fn imported_calibrations_prevent_rewriting_custom_bodies() {
     .ok(&src);
     assert!(run.stdout.ends_with(body));
 }
+
+#[test]
+fn formal_angle_wrap_is_observable_under_division_and_control() {
+    for operation in [
+        "rz((a+a)/2) v;",
+        "rz((-a)/2) v;",
+        "crz(-a) u,v;",
+        "ctrl @ rx(-a) u,v;",
+        "cry(a+a) u,v;",
+        "rz((a/a)*a) v;",
+    ] {
+        let source = format!(
+            "gate f(a) u,v {{ {operation} }} const angle[8] k=3*pi/2; qubit q; qubit r; h q; h q; f(k) q,r;"
+        );
+        assert_eq!(
+            run(&source, &["-O3", "--inline-custom-gates"]),
+            source.replace("h q; h q;", "")
+        );
+    }
+    let source = "gate half(a,b) r { p((a+b)/2) r; } gate wrapped r { half(3*pi/2,3*pi/2) r; } qubit q; wrapped q; s q;";
+    assert_eq!(run(source, &["-O3"]), source);
+    assert_eq!(run(source, &["-O3", "--inline-custom-gates"]), source);
+}
+
+#[test]
+fn name_conflicts_are_checked_even_in_opaque_scopes() {
+    for body in [
+        "qubit x; gate h a { U(pi/2,0,pi) a; } h x;",
+        "gate h a { U(pi/2,0,pi) a; } qubit x; h x;",
+        "gate h a { U(pi/2,0,pi) a; } extern x(int);",
+        "gate h a { U(pi/2,0,pi) a; } def x(int n) {}",
+        "gate h a,b { ctrl @ U(pi/2,0,pi) a,b; } qubit a; qubit b; box { h a,b; }",
+        "gate cu(a,b,c) u,v { } qubit q; qubit r; box { cu(0,0,0) q,r; }",
+    ] {
+        let source = format!("OPENQASM 3.1; {body}");
+        let run = Tzap::new(&["-", "-O3", "-q", "-o", "-"])
+            .stdin(&source)
+            .run()
+            .failed(&source);
+        assert!(run.stdout.is_empty());
+        assert!(
+            run.stderr.contains("conflict") || run.stderr.contains("incompatible"),
+            "{}",
+            run.stderr
+        );
+    }
+    let source = "OPENQASM 3.1; gate f a { U(pi/2,0,0) a; } qubit q; if(true) { int U; f q; }";
+    let run = Tzap::new(&["-", "-O3", "--inline-custom-gates", "-q", "-o", "-"])
+        .stdin(source)
+        .run()
+        .ok(source);
+    assert_eq!(run.stdout, source);
+}

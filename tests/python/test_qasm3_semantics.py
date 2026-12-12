@@ -1,6 +1,7 @@
 """Independent comparison of classical control and quantum operations."""
 
 import random
+import re
 
 import pytest
 import tzap
@@ -308,3 +309,57 @@ def test_o3_runtime_angle_and_controlled_custom_gate(theta):
     assert Operator(loads(reference)).equiv(
         Operator(loads(bound)), atol=1e-11, rtol=1e-11
     ), output
+
+
+@pytest.mark.parametrize("version", ["3.0", "3.1"])
+@pytest.mark.parametrize("inline", [False, True])
+def test_generated_nested_gate_and_alias_operators(version, inline):
+    """Build the reference on physical wire indices, independent of the alias parser."""
+    header = f'OPENQASM {version}; include "stdgates.inc"; '
+    definitions = """gate inner a,b { h b; cx b,a; t b; }
+gate outer a,b,c { inner c,a; ccx a,c,b; tdg b; inner b,c; }
+"""
+    rng = random.Random(82911)
+    for _ in range(12):
+        order = rng.sample(range(4), 4)
+        view = order[::-1]
+        alias = (
+            "let first = q[{"
+            + ",".join(map(str, order))
+            + "}]; let rev = first[3:-1:0]; "
+        )
+        source = header + definitions + "qubit[4] q; " + alias + "h q[2]; h q[2]; "
+        reference = header + "qubit[4] q; "
+        for _ in range(12):
+            gate, arity = rng.choice(
+                [
+                    ("outer", 3),
+                    ("inner", 2),
+                    ("swap", 2),
+                    ("negctrl @ x", 2),
+                    ("ctrl @ rz(pi/3)", 2),
+                    ("inv @ s", 1),
+                ]
+            )
+            indices = rng.sample(range(4), arity)
+            operands = [f"rev[{i if rng.randrange(2) else i - 4}]" for i in indices]
+            source += gate + " " + ",".join(operands) + "; "
+            wires = [f"q[{view[i]}]" for i in indices]
+            if gate == "outer":
+                a, b, c = wires
+                reference += f"h {a}; cx {a},{c}; t {a}; ccx {a},{c},{b}; tdg {b}; h {c}; cx {c},{b}; t {c}; "
+            elif gate == "inner":
+                a, b = wires
+                reference += f"h {b}; cx {b},{a}; t {b}; "
+            else:
+                reference += gate + " " + ",".join(wires) + "; "
+        result = tzap.optimize_qasm(source, level="O3", inline_custom_gates=inline)
+        assert "h q[2]; h q[2];" not in result.qasm
+        parse(result.qasm)
+        # Resolve both alias views ourselves. SDKs differ on negative strides.
+        body = result.qasm.split(alias)[1]
+        body = re.sub(r"rev\[(-?\d+)\]", lambda m: f"q[{view[int(m[1])]}]", body)
+        actual = header + definitions + "qubit[4] q; " + body
+        assert Operator(loads(reference)).equiv(
+            Operator(loads(actual)), atol=1e-11, rtol=0
+        ), source

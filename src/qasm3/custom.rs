@@ -1,12 +1,12 @@
 //! Resolve a gate in its definition environment. Expansions are transactional:
 //! a failure in any child leaves the entire outer call in the source.
 use super::{
-    lower::Operation,
+    operation::{Resolved, signature},
     syntax::{Call, Definition, Kind},
     value::{Constants, eval},
     wires::Scope,
 };
-use crate::circuit::{CustomDefinition, CustomGate, Gate};
+use crate::circuit::{CustomDefinition, Gate};
 use std::{collections::HashSet, sync::Arc};
 
 const MAX_DEPTH: usize = 32;
@@ -39,7 +39,7 @@ impl<'a> Template<'a> {
             let Kind::Call(call) = &stmt.kind else {
                 return None;
             };
-            if stmt.annotated || call.name == def.name || scope.custom.contains("U") {
+            if stmt.annotated || call.name == def.name || scope.blocked.contains("U") {
                 return None;
             }
             if let Some(child) = scope.definitions.get(call.name) {
@@ -48,7 +48,7 @@ impl<'a> Template<'a> {
                     return None;
                 }
                 env.definitions.insert(call.name, child.clone());
-            } else if scope.custom.contains(call.name) || !is_internal(call.name) {
+            } else if scope.blocked.contains(call.name) || signature(call.name).is_none() {
                 return None;
             }
             let mut used = HashSet::new();
@@ -129,11 +129,8 @@ impl<'a> Template<'a> {
                     return None;
                 }
                 child.expand(&call.params, &env.constants, &q, out, work)?;
-            } else if call.name == "cu" {
-                cu(call, &env).ok()??.emit(&q, out);
             } else {
-                let op = Operation::resolve(call, &env).ok()??;
-                op.emit(&q, out);
+                Resolved::internal(call, &env).ok()??.emit(&q, out);
             }
             if out.len() > MAX_BODY {
                 return None;
@@ -169,83 +166,4 @@ impl<'a> Template<'a> {
             .expand(&call.params, &scope.constants, &wires, &mut out, &mut work)
             .map(|()| Resolved::Expanded(out)))
     }
-}
-
-pub(super) fn is_internal(name: &str) -> bool {
-    crate::qasm::Native::lookup(name).is_some() || matches!(name, "phase" | "cphase" | "cu")
-}
-
-pub(super) enum Resolved {
-    Native(Operation),
-    Custom(Arc<CustomDefinition>),
-    Expanded(Vec<Gate>),
-}
-
-impl Resolved {
-    pub fn cost(&self) -> usize {
-        match self {
-            Self::Native(op) => op.cost(),
-            Self::Custom(_) => 1,
-            Self::Expanded(body) => body.len().max(1),
-        }
-    }
-    pub fn emit(&self, q: &[u32], out: &mut Vec<Gate>) {
-        match self {
-            Self::Native(op) => op.emit(q, out),
-            Self::Custom(definition) => {
-                let mut operands = [0; 3];
-                operands[..q.len()].copy_from_slice(q);
-                out.push(Gate::Custom(CustomGate {
-                    definition: definition.clone(),
-                    operands,
-                }));
-            }
-            Self::Expanded(body) => {
-                out.extend(body.iter().map(|gate| gate.map_qubits(|i| q[i as usize])))
-            }
-        }
-    }
-}
-
-// CU(theta,phi,lambda,gamma) retains the Euler global phase on the control.
-pub(super) fn cu(call: &Call<'_>, scope: &Scope<'_>) -> Result<Option<Resolved>, String> {
-    if !call.modifiers.is_empty() || scope.custom.contains("U") {
-        return Ok(None);
-    }
-    let [theta, phi, lambda, gamma] = call.params.as_slice() else {
-        return Err("cu expects four parameters".into());
-    };
-    if call.operands.len() != 2 {
-        return Err("cu expects two operands".into());
-    }
-    let resolve = || {
-        let angle = |s| eval(s, &scope.constants)?.gate_angle();
-        let (theta, phi, lambda, gamma) =
-            (angle(theta)?, angle(phi)?, angle(lambda)?, angle(gamma)?);
-        if [&theta, &phi, &lambda, &gamma]
-            .iter()
-            .any(|a| a.has_symbols())
-        {
-            return None;
-        }
-        // The published 3.1 matrix and the reference stdgates.inc
-        // differ by a control phase for general theta. Keep cu intact
-        // unless the two conventions agree.
-        if !theta.is_zero() {
-            return None;
-        }
-        // U(0,phi,lambda) is diagonal. Apply gamma to the control.
-        let sum = crate::angle::AngleContext::default()
-            .add(&lambda, &phi)
-            .ok()?;
-        Some(Resolved::Expanded(vec![
-            Gate::p(gamma, 0),
-            Gate::cp {
-                lambda: sum,
-                control: 0,
-                target: 1,
-            },
-        ]))
-    };
-    Ok(resolve())
 }

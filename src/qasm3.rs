@@ -7,6 +7,7 @@ mod custom;
 mod imports;
 pub use imports::resolve_includes;
 mod lower;
+mod operation;
 mod syntax;
 mod value;
 mod wires;
@@ -111,7 +112,7 @@ pub fn parse_with_options(source: &str, inline_custom_gates: bool) -> Result<Pro
     let mut scope = wires::Scope::default();
     for s in &block {
         if let Kind::Calibration(name) = s.kind {
-            scope.custom.insert(name);
+            scope.blocked.insert(name);
         }
     }
     p.lower(&block, scope, true)?;

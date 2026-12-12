@@ -13,6 +13,9 @@ pub(super) enum Value {
     // Only angle values permit exact modular arithmetic. None denotes
     // floating point, Some(0) the target's default angle precision.
     Symbolic(Angle, Option<u32>),
+    // An angle of unknown precision in a gate definition. Keep the
+    // unreduced expression for operations that respect a full turn.
+    Formal(Angle),
     Int(i64, Option<IntType>),
     // Retain the source-order binary64 value separately from the exact
     // expression. Reconstructing it after simplification loses cancellation.
@@ -123,32 +126,47 @@ impl Value {
     pub fn angle(&self) -> Option<Angle> {
         match self {
             Self::Int(i, _) => Angle::rational(*i, 1).ok(),
-            Self::Real(a, ..) | Self::Symbolic(a, _) => Some(a.clone()),
+            Self::Real(a, ..) | Self::Symbolic(a, _) | Self::Formal(a) => Some(a.clone()),
             Self::Fixed { bits, ticks } => AngleContext::default()
                 .big_pi_fraction((*ticks).into(), (1u64 << (bits - 1)).into())
                 .ok(),
         }
     }
 
-    // Gate formals are continuous, so an integer actual must not cause
-    // integer division inside a gate definition.
     pub(super) fn into_parameter(self) -> Option<Self> {
         match self {
-            Self::Int(n, _) => Self::real(self.angle()?, Precision::Exact, n as f64),
-            Self::Fixed { bits, ticks } => Self::real(
-                self.angle()?,
-                Precision::Exact,
-                (ticks as f64) * PI / ((1u64 << (bits - 1)) as f64),
-            ),
-            value => Some(value),
+            Self::Symbolic(..) | Self::Formal(_) => Some(self),
+            _ => Some(Self::Formal(self.gate_angle()?)),
         }
+    }
+
+    // Angle parameters wrap after each operation. Integer scaling and
+    // addition commute with wrapping. Division and controlled axis rotations
+    // do not. Leave those calls intact if the unreduced value might differ
+    // from its representative in [0, 2*pi).
+    pub fn phase_sensitive_angle(&self) -> Option<Angle> {
+        let a = self.gate_angle()?;
+        if matches!(self, Self::Formal(_)) {
+            let in_range = if let Some(p) = a.pi_coefficient() {
+                let p = p.to_big_rational();
+                !p.is_negative() && p.numer() < &(p.denom() * 2)
+            } else {
+                // A rational lower bound avoids any floating-point comparison.
+                let r = a.as_rational()?.to_big_rational();
+                !r.is_negative() && r.numer() <= &(r.denom() * 6)
+            };
+            if !in_range {
+                return None;
+            }
+        }
+        Some(a)
     }
 
     fn binary64(&self) -> Option<f64> {
         match self {
             Self::Real(_, _, x) => Some(*x),
             Self::Int(i, _) => Some(*i as f64),
-            Self::Fixed { .. } | Self::Symbolic(..) => None,
+            Self::Fixed { .. } | Self::Symbolic(..) | Self::Formal(_) => None,
         }
     }
 
@@ -157,7 +175,10 @@ impl Value {
     // would permit arbitrarily large phase changes for large arguments.
     pub fn gate_angle(&self) -> Option<Angle> {
         let a = self.angle()?;
-        if matches!(self, Self::Fixed { .. } | Self::Symbolic(..)) {
+        if matches!(
+            self,
+            Self::Fixed { .. } | Self::Symbolic(..) | Self::Formal(_)
+        ) {
             return Some(a);
         }
         let (p, q) = a.affine_coefficients()?;
@@ -183,6 +204,7 @@ impl Value {
 
     fn negate(self) -> Option<Self> {
         match self {
+            Self::Formal(a) => Some(Self::Formal(a.checked_neg().ok()?)),
             Self::Symbolic(a, width) => Some(Self::Symbolic(a.checked_neg().ok()?, width)),
             Self::Fixed { bits, ticks } => Some(Self::fixed(bits, ticks.wrapping_neg())),
             Self::Int(n, ty) => Self::checked(n.checked_neg()?, ty),
@@ -203,6 +225,25 @@ impl Value {
 
     fn binary(self, op: &str, b: Self) -> Option<Self> {
         match (&self, &b) {
+            (Self::Formal(_), _) | (_, Self::Formal(_)) => {
+                let mut ctx = AngleContext::default();
+                let result = match (&self, op, &b) {
+                    (Self::Formal(x), "+", Self::Formal(y)) => ctx.add(x, y),
+                    (Self::Formal(x), "-", Self::Formal(y)) => ctx.sub(x, y),
+                    (Self::Formal(x), "*", Self::Int(n, _))
+                    | (Self::Int(n, _), "*", Self::Formal(x))
+                        if *n >= 0 =>
+                    {
+                        ctx.mul(x, &Angle::rational(*n, 1).ok()?)
+                    }
+                    (Self::Formal(_), "/", Self::Int(n, _)) if *n > 0 => {
+                        ctx.div(&self.phase_sensitive_angle()?, &b.angle()?)
+                    }
+                    // Angle / angle returns an unsigned integer, not a real ratio.
+                    _ => return None,
+                };
+                return Some(Self::Formal(result.ok()?));
+            }
             (Self::Symbolic(..), _) | (_, Self::Symbolic(..)) => {
                 // Avoid reassociation of floats and implicit width conversions.
                 let mut ctx = AngleContext::default();

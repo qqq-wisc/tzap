@@ -38,7 +38,8 @@ pub(super) enum Kind<'a> {
     Include(&'a str),
     Definition(Definition<'a>),
     NativeCcz,
-    Subroutine(Vec<Decl<'a>>, Block<'a>),
+    Subroutine(&'a str, Vec<Decl<'a>>, Block<'a>),
+    Extern(&'a str),
     Branches(Vec<Block<'a>>),
     For(&'a str, Block<'a>),
     Declare(Decl<'a>, Option<Operand<'a>>),
@@ -49,6 +50,19 @@ pub(super) enum Kind<'a> {
     Measure(Operand<'a>, Option<Operand<'a>>),
     Calibration(&'a str),
     Fence,
+}
+
+impl<'a> Kind<'a> {
+    pub fn binding(&self) -> Option<&'a str> {
+        match self {
+            Self::Declare(d, _) => Some(d.name),
+            Self::Constant(name, ..)
+            | Self::Alias(name, _)
+            | Self::Subroutine(name, ..)
+            | Self::Extern(name) => Some(name),
+            _ => None,
+        }
+    }
 }
 
 pub(super) struct Decl<'a> {
@@ -303,7 +317,7 @@ peg::parser! {
             / kw("while") cond(d) b:body(d) {Kind::Branches(vec![b])}
             / kw("for") scalar(d) _ name:id() _ kw("in") (set(d) / "[" _ range(d) _ "]" / expr(d)) _ b:body(d) {Kind::For(name,b)}
             / kw("switch") new_version() cond(d) "{" _ arms:case(d)* "}" {Kind::Branches(arms)}
-            / kw("def") id() _ "(" _ args:list(<argument(d)>)? _ ")" _ ret(d)? _ b:scope(d) {Kind::Subroutine(args.unwrap_or_default(),b)}
+            / kw("def") name:id() _ "(" _ args:list(<argument(d)>)? _ ")" _ ret(d)? _ b:scope(d) {Kind::Subroutine(name,args.unwrap_or_default(),b)}
         rule assign() = "**="/"<<="/">>="/['+'|'-'|'*'|'/'|'&'|'|'|'~'|'^'|'%']? "="
         rule simple(d: usize) -> Kind<'input> =
             "include" prelude() file:string() _ ";" {Kind::Include(file)}
@@ -332,8 +346,8 @@ peg::parser! {
                     None => Kind::Fence,
                 }
             }
+            / kw("extern") name:id() _ "(" _ list(<extern_arg(d) {}>)? _ ")" (_ ret(d))? _ ";" {Kind::Extern(name)}
             / ("defcalgrammar" prelude() string()
-              / kw("extern") id() _ "(" _ list(<extern_arg(d) {}>)? _ ")" (_ ret(d))?
               / (kw("delay") size(d) _ / kw("barrier")) list(<operand(d)>)?
               / kw("return") expr(d)?
               / kw("break") / kw("continue") / kw("end")

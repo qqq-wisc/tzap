@@ -344,7 +344,9 @@ before optimization. It uses the constants in scope at each definition.
 This option also works for supported parameterized gates and gates with more
 than three qubits. A gate formal uses continuous arithmetic. For example,
 passing an integer to a gate does not make division of its formal parameter
-an integer division.
+an integer division. A gate parameter can wrap by a full turn. If that
+wrap could change the result of a division or a controlled rotation,
+tzap keeps the original call. It applies this check to nested calls too.
 
 The original definition remains available to other calls. A modifier on a custom
 call, an unsupported expression, a barrier in the body, or an unresolved child
@@ -359,7 +361,8 @@ This rule can change a program that deliberately assigns a different meaning
 to a built-in name. Rename such a gate and its calls to preserve the local meaning.
 For example, a conflicting `cu1` becomes a definition that calls `cp`.
 A recognized equivalent CCZ definition can stay in the file.
-Calibrated names stay outside the optimizer.
+If the parameter or operand count conflicts with the internal signature,
+tzap reports an error. Calibrated names stay outside the optimizer.
 
 The report counts each exact custom call once. With inlining, it counts the expanded
 operations instead. It excludes definitions and calls left outside the circuits.
@@ -430,6 +433,19 @@ uv run --extra test python -m pytest tests/python/test_python_cli.py tests/pytho
 ```
 
 ### Run the paired OpenQASM 3.0 benchmarks
+
+To run the upstream grammar fixtures and examples, check out the
+[OpenQASM repository](https://github.com/openqasm/openqasm) at tags
+`spec/v3.0.0` and `spec/v3.1.0` in separate directories. Set the paths below.
+
+```sh
+TZAP_OPENQASM_30=/path/to/3.0 TZAP_OPENQASM_31=/path/to/3.1 \
+  cargo test --lib qasm3::tests::upstream -- --ignored --nocapture
+```
+
+The tests check syntax separately from binding. They optimize each valid
+example at O3 and parse the result again. For the examples with binding
+errors they check the diagnostic.
 
 The [custom gate tests](../tests/qasm3_custom.rs) exercise the CLI flags, include order,
 diagnostics, and both phase passes. The [matrix checks](../tests/python/test_qasm3_custom.py)

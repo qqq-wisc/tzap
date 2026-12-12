@@ -39,7 +39,8 @@ enum Storage {
 #[derive(Clone, Default)]
 pub(super) struct Scope<'a> {
     pub constants: Constants<'a>,
-    pub custom: HashSet<&'a str>,
+    /// Calibrated, locally hidden, or user-defined names that cannot use native lookup.
+    pub blocked: HashSet<&'a str>,
     pub definitions: HashMap<&'a str, Arc<super::custom::Template<'a>>>,
     pub standard: bool,
     pub in_subroutine: bool,
@@ -57,7 +58,7 @@ impl<'a> Scope<'a> {
     pub fn subroutine(&self) -> Self {
         Self {
             constants: self.constants.closed(),
-            custom: self.custom.clone(),
+            blocked: self.blocked.clone(),
             definitions: self.definitions.clone(),
             standard: self.standard,
             in_subroutine: true,
@@ -88,8 +89,8 @@ impl<'a> Scope<'a> {
         self.storage.insert(name, kind);
         // A pass might synthesize a gate whose spelling is hidden in
         // this scope, even though the input never called that gate.
-        if super::custom::is_internal(name) {
-            self.custom.insert(name);
+        if super::operation::signature(name).is_some() {
+            self.blocked.insert(name);
         }
     }
     pub fn loop_variable(&mut self, name: &'a str) {

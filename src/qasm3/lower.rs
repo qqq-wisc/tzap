@@ -1,187 +1,20 @@
-//! Translate only operations whose complete meaning is known. Never apply a
-//! control to a projective decomposition (in particular U or a user gate).
+//! Form straight-line regions. Only resolved operations with unambiguous
+//! storage can extend a region. Every other statement terminates it.
 use super::{
     Program, Region,
-    custom::{Resolved, Template},
-    syntax::{Block, Call, Kind, Statement},
-    value::{eval, integer},
+    custom::Template,
+    operation::{self, Resolved},
+    syntax::{Block, Kind, Statement},
     wires::{Index, Lanes, Scope, Wire},
 };
 use crate::{
     angle::Angle,
     circuit::{Circuit, Gate, GateSet},
-    qasm::Native,
 };
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
 };
-
-pub(super) struct Operation {
-    gate: Native,
-    params: Vec<Angle>,
-    negative: Vec<usize>,
-    repeat: usize,
-}
-
-impl Operation {
-    pub(super) fn resolve(call: &Call<'_>, scope: &Scope<'_>) -> Result<Option<Self>, String> {
-        use Native::*;
-        if scope.custom.contains(call.name) || scope.custom.contains("U") {
-            return Ok(None);
-        }
-        let Some(mut gate) = Native::lookup(match call.name {
-            "gphase" | "phase" => "p",
-            "cphase" => "cp",
-            s => s,
-        }) else {
-            return Ok(None);
-        };
-        let mut power = 1i64;
-        let mut controls = 0usize;
-        let mut negative = vec![];
-        for &(modifier, n) in &call.modifiers {
-            let n = match n {
-                None => 1,
-                Some(s) => match integer(s, &scope.constants) {
-                    Some(i) => i,
-                    None => return Ok(None),
-                },
-            };
-            match modifier {
-                "ctrl" | "negctrl" => {
-                    if n < 1 {
-                        return Err("control count must be positive".into());
-                    }
-                    // The 3.1 formula for negctrl(n) tests !(c1 && ... && cn).
-                    // Only explicit chains of negctrl test each bit separately.
-                    if n > 2 || (modifier == "negctrl" && n > 1) {
-                        return Ok(None);
-                    }
-                    if modifier == "negctrl" {
-                        negative.extend(controls..controls + n as usize)
-                    }
-                    controls += n as usize;
-                }
-                "inv" => power = -power,
-                _ => {
-                    let Some(p) = power.checked_mul(n).filter(|p| p.unsigned_abs() <= 256) else {
-                        return Ok(None);
-                    };
-                    power = p;
-                }
-            }
-        }
-        if call.name == "gphase" {
-            if controls == 0 {
-                return Ok(None);
-            }
-            controls -= 1;
-        }
-        let (parameters, arity) = gate.signature();
-        if parameters != call.params.len() || arity + controls != call.operands.len() {
-            return Err(format!(
-                "{} expects {parameters} parameters and {} operands",
-                call.name,
-                arity + controls
-            ));
-        }
-        let Some(mut params) = call
-            .params
-            .iter()
-            .map(|s| eval(s, &scope.constants)?.gate_angle())
-            .collect::<Option<Vec<_>>>()
-        else {
-            return Ok(None);
-        };
-        if params.iter().any(Angle::has_symbols)
-            && (controls != 0 || !matches!(gate, Rz | Rx | Ry | P))
-        {
-            return Ok(None);
-        }
-        for _ in 0..controls {
-            gate = match gate {
-                X => Cx,
-                Y => Cy,
-                Z => Cz,
-                H => Ch,
-                P => Cp,
-                Rx => Crx,
-                Ry => Cry,
-                Rz => Crz,
-                Swap => Cswap,
-                Cx => Ccx,
-                Cz => Ccz,
-                S | Sdg | T | Tdg => {
-                    let k = match gate {
-                        S => 2,
-                        Sdg => -2,
-                        T => 1,
-                        _ => -1,
-                    };
-                    params.push(Angle::pi_fraction(k, 4).unwrap());
-                    Cp
-                }
-                _ => return Ok(None),
-            };
-        }
-        if power < 0 {
-            gate = match gate {
-                S => Sdg,
-                Sdg => S,
-                T => Tdg,
-                Tdg => T,
-                Sx => {
-                    power *= 3;
-                    Sx
-                }
-                U2 | U => return Ok(None),
-                _ => {
-                    for p in &mut params {
-                        let Ok(neg) = p.checked_neg() else {
-                            return Ok(None);
-                        };
-                        *p = neg;
-                    }
-                    gate
-                }
-            };
-        }
-        Ok(Some(Self {
-            gate,
-            params,
-            negative,
-            repeat: power.unsigned_abs() as usize,
-        }))
-    }
-
-    pub(super) fn cost(&self) -> usize {
-        self.repeat * self.gate.emitted() + self.negative.len() * 2
-    }
-    pub(super) fn emit(&self, q: &[u32], out: &mut Vec<Gate>) {
-        for &i in &self.negative {
-            out.push(Gate::x(q[i]))
-        }
-        for _ in 0..self.repeat {
-            // The projective Euler expansion of U often has one or two
-            // zero angles. Don't introduce identity rotations as pass input.
-            if matches!(self.gate, Native::U | Native::U2) {
-                let mut euler = Vec::with_capacity(3);
-                self.gate.emit(&self.params, q, &mut euler);
-                out.extend(
-                    euler
-                        .into_iter()
-                        .filter(|g| !g.angle().is_some_and(Angle::is_zero)),
-                );
-            } else {
-                self.gate.emit(&self.params, q, out);
-            }
-        }
-        for &i in self.negative.iter().rev() {
-            out.push(Gate::x(q[i]))
-        }
-    }
-}
 
 #[derive(Default)]
 struct Builder<'a> {
@@ -212,7 +45,7 @@ impl<'a> Builder<'a> {
         let mut circuit = Circuit::new(b.names.len());
         circuit.gates = b.gates;
         let mut shadowed = GateSet::EMPTY;
-        for name in &scope.custom {
+        for name in &scope.blocked {
             if let Some(kind) = crate::circuit::GateKind::parse(name)
                 && kind != crate::circuit::GateKind::Custom
             {
@@ -345,14 +178,8 @@ impl Program<'_> {
             };
             if !stmt.annotated
                 && let Kind::Call(call) = &stmt.kind
-                && let Some(op) = (if let Some(def) = scope.definitions.get(call.name) {
-                    def.instantiate(call, &scope, self.inline)
-                } else if call.name == "cu" && !scope.custom.contains(call.name) {
-                    super::custom::cu(call, &scope)
-                } else {
-                    Operation::resolve(call, &scope).map(|op| op.map(Resolved::Native))
-                })
-                .map_err(&line_error)?
+                && let Some(op) =
+                    Resolved::resolve(call, &scope, self.inline).map_err(&line_error)?
             {
                 let mut args = Vec::new();
                 for arg in &call.operands {
@@ -370,12 +197,7 @@ impl Program<'_> {
                 }
             }
             builder.finish(self, &scope);
-            let binding = match &stmt.kind {
-                Kind::Declare(d, _) => Some(d.name),
-                Kind::Constant(name, ..) | Kind::Alias(name, _) => Some(*name),
-                _ => None,
-            };
-            if let Some(name) = binding
+            if let Some(name) = stmt.kind.binding()
                 && !declared.insert(name)
             {
                 return Err(line_error(format!("duplicate declaration '{name}'")));
@@ -395,15 +217,36 @@ impl Program<'_> {
                         || !scope.standard
                         || ["h", "ccx", "z"]
                             .iter()
-                            .any(|name| scope.custom.contains(name))
+                            .any(|name| scope.blocked.contains(name))
                     {
-                        scope.custom.insert("ccz");
+                        scope.blocked.insert("ccz");
                     }
                 }
                 Kind::Definition(def) => {
-                    if super::custom::is_internal(def.name) && !scope.custom.contains(def.name) {
+                    if let Some((params, arity)) = operation::signature(def.name) {
+                        if scope.blocked.contains(def.name) {
+                            continue;
+                        }
+                        if (params, arity) != (def.params.len(), def.qubits.len()) {
+                            return Err(line_error(format!(
+                                "incompatible redefinition of '{}': expected {params} parameters and {arity} operands",
+                                def.name
+                            )));
+                        }
+                        if !scope.standard
+                            && def.name != "U"
+                            && let Some(hidden) = block
+                                .iter()
+                                .filter_map(|s| s.kind.binding())
+                                .find(|name| operation::is_standard(name))
+                        {
+                            return Err(line_error(format!(
+                                "cannot supply internal '{}': stdgates.inc would conflict with '{hidden}'",
+                                def.name
+                            )));
+                        }
                         self.override_definition(stmt, def.name, &mut scope);
-                    } else if scope.custom.insert(def.name) && !stmt.annotated {
+                    } else if scope.blocked.insert(def.name) && !stmt.annotated {
                         if let Some(template) = Template::compile(def, &scope) {
                             scope
                                 .definitions
@@ -423,7 +266,7 @@ impl Program<'_> {
                     };
                     let n = scope.declare(d, stmt.span.start + 1).map_err(&line_error)?;
                     if let Some(qs) = measured {
-                        if !scope.custom.contains("measure")
+                        if !scope.blocked.contains("measure")
                             && scope.register_width(d.name).is_some_and(|w| w != qs.len())
                         {
                             return Err(line_error("measurement size mismatch".into()));
@@ -439,7 +282,7 @@ impl Program<'_> {
                 }
                 Kind::Alias(name, s) => scope.alias(name, s, self.v31).map_err(&line_error)?,
                 // Subroutine durations can be observed indirectly via other calls.
-                Kind::Subroutine(args, body) if !stmt.annotated && !self.observes_duration => {
+                Kind::Subroutine(_, args, body) if !stmt.annotated && !self.observes_duration => {
                     let mut inner = scope.subroutine();
                     let mut formals = HashSet::new();
                     for (i, d) in args.iter().enumerate() {
@@ -467,7 +310,7 @@ impl Program<'_> {
                     // place. Count native operations without changing syntax.
                     if let Some(qs) = scope.resolve(q, true).map_err(&line_error)? {
                         if let Kind::Measure(_, Some(c)) = &stmt.kind
-                            && !scope.custom.contains("measure")
+                            && !scope.blocked.contains("measure")
                             && let Some(cs) = scope.resolve(c, false).map_err(&line_error)?
                             && cs.len() != qs.len()
                         {
