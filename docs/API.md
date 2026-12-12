@@ -200,7 +200,9 @@ that body even if the replacement contains zero or several gates.
   `gate ccz a,b,c { h c; ccx a,b,c; h c; }`. Its definition is preserved.
   Timed statements, boxes, calibration bodies, and calibrated gate names
   are preserved. Subroutines stay intact when the source uses `durationof`.
-  Other includes remain in the source and are not loaded from disk.
+  An include other than `stdgates.inc` can provide calibrations for any
+  gate. In this case tzap preserves the gate calls throughout the program.
+  It does not read external files.
 - This is a source optimizer. It checks syntax and resolved gate operands
   but leaves general classical type checking, external linking, and scheduling
   to the target compiler. Decomposition applies only to eligible regions.
@@ -209,7 +211,11 @@ that body even if the replacement contains zero or several gates.
 ### Parameters and reporting
 
 For eligible logical gate parameters, tzap treats decimal literals and
-multiples of pi as exact mathematical values. Integer division truncates.
+multiples of pi as exact mathematical values. Integer division truncates
+toward zero. The evaluator checks the width of integer constants and leaves
+uncertain promotions and overflow in the source. For classical constants of
+type `float[32]` or `float[64]`, it checks for rounding before substitution.
+It assumes binary64 for an unsized `float`.
 Explicit `angle[n]` constants can enter a pass when representable exactly
 as ticks, with modular addition and truncating division. Runtime parameters,
 casts, calls, and unsupported arithmetic stay in source. This model does

@@ -3,6 +3,28 @@
 //! statements from the input. Only the small constant subset is evaluated.
 use std::ops::Range;
 
+// The nesting limit is part of the result. Cache both a successful end
+// position and a failed match, for a given depth at this input position.
+type DurationMemo = std::rc::Rc<std::cell::Cell<Option<(usize, Option<usize>)>>>;
+
+// qasm3Lexer.g4's ValidUnicode is narrower than char::is_alphabetic,
+// which would also admit some combining marks and enclosed letters.
+fn letter(c: char) -> bool {
+    use unicode_general_category::{GeneralCategory::*, get_general_category};
+    if c.is_ascii() {
+        return c.is_ascii_alphabetic() || c == '_';
+    }
+    matches!(
+        get_general_category(c),
+        UppercaseLetter
+            | LowercaseLetter
+            | TitlecaseLetter
+            | ModifierLetter
+            | OtherLetter
+            | LetterNumber
+    )
+}
+
 pub(super) struct Statement<'a> {
     pub span: Range<usize>,
     pub kind: Kind<'a>,
@@ -153,11 +175,14 @@ peg::parser! {
     pub(super) grammar qasm(v31: bool) for str {
         rule _ = quiet!{([' '|'\t'|'\r'|'\n'] / "//" line() / "/*" (!"*/" [_])* "*/")*}
         rule line() = [^'\r'|'\n']*
-        rule letter() = ['_'] / [c if c.is_alphabetic()]
+        rule letter() = [c if super::letter(c)]
         rule cont() = letter() / ['0'..='9']
         rule word() -> &'input str = $(letter() cont()*)
         rule id() -> &'input str = quiet!{s:word() {? (!reserved(s,v31)).then_some(s).ok_or("identifier") }} / expected!("identifier")
         rule kw(s: &'static str) = #{|input,pos| peg::ParseLiteral::parse_string_literal(input,pos,s)} !cont() _
+        // VERSION_IDENTIFIER and ARBITRARY_STRING lexer modes skip just
+        // whitespace between the keyword and its argument.
+        rule prelude() = !cont() [' '|'\t'|'\r'|'\n']*
         rule hardware() -> &'input str = $("$" ['0'..='9']+)
         rule digits() = ['0'..='9'] ("_"? ['0'..='9'])*
         rule decimal() = (digits() ("." digits()?)? / "." digits()) (['e'|'E'] ['+'|'-']? digits())?
@@ -180,8 +205,21 @@ peg::parser! {
         rule expr(d: usize) -> &'input str = $(limit(d) term(d) (_ binary() _ term(d))*)
         rule binary() = "**"/"&&"/"||"/">>"/"<<"/"=="/"!="/"<="/">="/ "+" !"+" / ['*'|'/'|'%'|'-'|'>'|'<'|'&'|'^'|'|']
         rule term(d: usize) = (['~'|'!'|'-'] _)* atom(d) (_ index(d))*
+        // Assignment, timed gate, declaration and expression statements can
+        // share a prefix. Backtracking across a durationof block at every
+        // level would reparse its nested statements exponentially often.
+        #[cache]
+        rule duration_memo() -> DurationMemo = { Default::default() }
+        rule durationof(d: usize) = kw("durationof") "(" _ memo:duration_memo()
+            result:(
+                #{|_,pos| match memo.get() {
+                    Some((depth,end)) if depth == d => peg::RuleResult::Matched(end.unwrap_or(pos),end),
+                    _ => peg::RuleResult::Failed,
+                }}
+                / end:(scope(d+1) _ ")" p:position!() {p})? {memo.set(Some((d,end))); end}
+            ) {? result.map(|_|()).ok_or("durationof scope") }
         rule atom(d: usize) = "(" _ expr(d+1) _ ")"
-            / kw("durationof") "(" _ scope(d+1) _ ")"
+            / durationof(d)
             / (scalar(d) / array(d)) _ "(" _ expr(d+1) _ ")"
             / id() (_ params(d))? / literal()
         rule params(d: usize) -> Vec<&'input str> = "(" _ xs:list(<expr(d+1)>)? _ ")" {xs.unwrap_or_default()}
@@ -193,7 +231,15 @@ peg::parser! {
         rule indexed(d: usize) -> Operand<'input> = name:id() indices:(_ i:index(d) {i})* {Operand{name,indices}}
         rule operand(d: usize) -> Operand<'input> = indexed(d) / name:hardware() {Operand{name,indices:vec![]}}
         pub rule alias() -> Vec<Operand<'input>> = _ ops:(operand(0) ++ (_ "++" _)) _ {ops}
-        rule init(d: usize) = limit(d) ("{" _ list(<init(d+1) {}>) _ "}" / measure(d) / expr(d))
+        // In addition to aliases, the specification's "Array concatenation
+        // and slicing" section permits ++ on the RHS of an array initializer
+        // or assignment. It is not a general arithmetic or call operator.
+        rule rhs(d: usize, concat: bool) =
+            expr(d) !(_ "++")
+            / ({? concat.then_some(()).ok_or("array concatenation") }) indexed(d) (_ "++" _ indexed(d))+
+        // A measurement can initialize a declaration by itself, but may not
+        // appear inside an array literal or as part of a larger expression.
+        rule init(d: usize, concat: bool) = limit(d) ("{" _ list(<init(d+1,false) {}>) _ "}" / rhs(d,concat))
         rule measure(d: usize) -> Operand<'input> = kw("measure") q:operand(d) {q}
 
         rule scalar(d: usize) = limit(d) (
@@ -219,7 +265,7 @@ peg::parser! {
                 ("(" _ list(<$(argument(d) / expr(d))>)? _ ")" _)? list(<hardware() / id()>) _ ret(d)? _ cal_body(d) {Kind::Calibration(name)}
 
         rule modifier(d: usize) -> (&'input str,Option<&'input str>) =
-            m:$("ctrl"/"negctrl"/"inv"/"pow") !cont() _ n:("(" _ e:expr(d) _ ")" _ {e})? "@" _
+            m:$("ctrl"/"negctrl"/"inv"/"pow") !cont() _ n:("(" _ e:expr(d) _ ")" _ {e})? "@" !letter() _
             {? (match m {"inv"=>n.is_none(),"pow"=>n.is_some(),_=>true}).then_some((m,n)).ok_or("valid gate modifier") }
         rule call(d: usize) -> Kind<'input> =
             modifiers:modifier(d)* name:id() _ args:params(d)? _ timing:size(d)? _
@@ -248,7 +294,7 @@ peg::parser! {
             / kw("def") id() _ "(" _ args:list(<argument(d)>)? _ ")" _ ret(d)? _ b:scope(d) {Kind::Subroutine(args.unwrap_or_default(),b)}
         rule assign() = "**="/"<<="/">>="/['+'|'-'|'*'|'/'|'&'|'|'|'~'|'^'|'%']? "="
         rule simple(d: usize) -> Kind<'input> =
-            kw("include") file:string() _ ";" {Kind::Include(file)}
+            "include" prelude() file:string() _ ";" {Kind::Include(file)}
             / kw("gate") name:id() _ params:("(" _ p:list(<id()>)? _ ")" _ {p})?
                 qubits:list(<id()>) _ body:scope(d) {
                 if name=="ccz" && params.flatten().is_none() && is_ccz(&qubits,&body) {
@@ -258,47 +304,65 @@ peg::parser! {
             / kw("box") size(d)? _ scope(d) {Kind::Fence}
             / kw("cal") cal_body(d) {Kind::Fence}
             / calibration(d)
-            / kw("const") ty:$(scalar(d)) _ name:id() _ "=" _ s:$(init(d)) _ ";" {Kind::Constant(name,ty,s)}
+            / kw("const") ty:$(scalar(d)) _ name:id() _ "=" _ s:$(measure(d) / init(d,false)) _ ";" {Kind::Constant(name,ty,s)}
             / kw("let") name:id() _ "=" _ s:$(expr(d) (_ "++" _ expr(d))*) _ ";" {Kind::Alias(name,s)}
             / a:register(d) _ ";" {Kind::Declare(a,None)}
             / (kw("input")/kw("output")) a:classical(d) _ ";" {Kind::Declare(a,None)}
-            / a:classical(d) _ m:("=" _ v:(q:measure(d) {Some(q)} / init(d) {None}) _ {v})? ";" {
+            / a:classical(d) _ m:("=" _ v:(q:measure(d) {Some(q)} / init(d,a.ty.starts_with("array")) {None}) _ {v})? ";" {
                 Kind::Declare(a,m.flatten())
             }
             / kw("reset") q:operand(d) _ ";" {Kind::Reset(q)}
+            / kw("return") q:measure(d) _ ";" {Kind::Measure(q,None)}
             / q:measure(d) _ c:("->" _ c:indexed(d) _ {c})? ";" {Kind::Measure(q,c)}
-            / c:indexed(d) _ "=" _ q:measure(d) _ ";" {Kind::Measure(q,Some(c))}
-            / (kw("defcalgrammar") string()
+            / c:indexed(d) _ op:$(assign()) _ value:(q:measure(d) {Some(q)} / rhs(d,op=="=") {None}) _ ";" {
+                match value {
+                    Some(q) => Kind::Measure(q,Some(c)),
+                    None => Kind::Fence,
+                }
+            }
+            / ("defcalgrammar" prelude() string()
               / kw("extern") id() _ "(" _ list(<extern_arg(d) {}>)? _ ")" (_ ret(d))?
               / (kw("delay") size(d) _ / kw("barrier")) list(<operand(d)>)?
-              / kw("return") (expr(d)/measure(d))?
+              / kw("return") expr(d)?
               / kw("break") / kw("continue") / kw("end")
-              / indexed(d) _ assign() _ expr(d)
               ) _ ";" {Kind::Fence}
             / call(d)
             / expr(d) _ ";" {Kind::Fence}
         rule statement(d: usize) -> Statement<'input> =
-            limit(d) start:position!() a:("@" word() line() _)* k:(
-                control(d) / simple(d)
-                / "#"? "pragma" !cont() [' '|'\t']* [^'\r'|'\n'|' '|'\t'] line() {Kind::Fence}
-                / new_version() b:scope(d) {Kind::Branches(vec![b])}
-            ) end:position!() {Statement{span:start..end,kind:k,single:false,annotated:!a.is_empty()}}
+            limit(d) start:position!() s:(
+                "#"? "pragma" !cont() [' '|'\t']* [^'\r'|'\n'|' '|'\t'] line() {(Kind::Fence,false)}
+                / new_version() b:scope(d) {(Kind::Branches(vec![b]),false)}
+                / a:("@" word() line() _)* k:(control(d) / simple(d)) {(k,!a.is_empty())}
+            ) end:position!() {Statement{span:start..end,kind:s.0,single:false,annotated:s.1}}
         rule statements(d: usize) -> Block<'input> = b:(s:statement(d) _ {s})* {b}
         rule prefix() = "\u{feff}"? _
-        rule header() -> &'input str = kw("OPENQASM") s:$(['0'..='9']+ ("." ['0'..='9']+)?) _ ";" {s}
-        // Avoid treating an ordinary QASM 2 comment or gate name as a
-        // declaration. Ambiguous legacy qreg/creg inputs stay on the 2.0 path.
+        rule header() -> &'input str = "OPENQASM" prelude() s:$(['0'..='9']+ ("." ['0'..='9']+)?) _ ";" {s}
+        // These scans only test for actual tokens outside comments or quoted
+        // strings. A declaration, assignment, or expression statement can
+        // follow any number of legacy qreg, creg, or gate statements.
+        rule token() = (word() / string() / [_]) _
+        // A directive's line or a calibration payload can contain arbitrary
+        // text, including an apparent comment opener with no closing token.
+        rule duration_token() =
+            ("#"? "pragma" !cont() line() / "@" word() line() / kw("cal") cal_body(0) / calibration(0)) _
+            / token()
+        pub rule observes_duration() = prefix() (!kw("durationof") duration_token())* &kw("durationof")
+            #{|input, _| peg::RuleResult::Matched(input.len(), ())}
+        pub rule hardware_operand() = prefix() (!hardware() token())* &hardware()
+            #{|input, _| peg::RuleResult::Matched(input.len(), ())}
+        rule expression_statement() = expr(0) _ ";"
         rule marker() =
             ("qubit"/"bit"/"input"/"output"/"const"/"let"/"defcalgrammar"/"defcal"/"def"/"cal"/"extern"
             /"pragma"/"for"/"while"/"switch"/"box"/"delay"/"int"/"uint"/"float"/"bool"/"complex"
-            /"duration"/"stretch"/"angle"/"array"/"ctrl"/"inv"/"negctrl"/"pow"/"gphase") !cont()
-            / "@" / "#" / "$" / [c if !c.is_ascii() && c.is_alphabetic()]
+            /"durationof"/"duration"/"stretch"/"angle"/"array"/"ctrl"/"inv"/"negctrl"/"pow"/"gphase"
+            /"if"/"end"/"return"/"continue"/"break") !cont()
+            / kw("include") !("\"qelib1.inc\"" / "'qelib1.inc'")
+            / (kw("qreg") / kw("creg")) id() _ !("[" _ ['0'..='9']+ _ "]")
+            / kw("measure") operand(0) _ ";"
+            / "@" / "#" / "$" / "++" / "=" / "**" / ":" / [c if !c.is_ascii() && super::letter(c)]
+            / (";" / "}" / "{") _ ("{" / expression_statement())
         pub rule distinctive() = prefix() (
-            kw("include") !("\"qelib1.inc\"" / "'qelib1.inc'")
-            / marker() / "{"
-            / (kw("gate") / kw("qreg") / kw("creg") / kw("reset") / kw("measure") / kw("barrier") / kw("if"))
-                ((!marker() (word() / [_])) _)* &marker()
-            / id() _ params(0)? _ &hardware()
+            "{" / expression_statement() / (!marker() token())* &marker()
         ) #{|input, _| peg::RuleResult::Matched(input.len(), ())}
         pub rule version() -> &'input str = prefix() s:header() #{|input, _| peg::RuleResult::Matched(input.len(), ())} {s}
         pub rule program() -> Block<'input> = prefix() header()? _ b:statements(0) {b}

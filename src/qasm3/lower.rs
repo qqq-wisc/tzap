@@ -26,10 +26,7 @@ struct Operation {
 impl Operation {
     fn resolve(call: &Call<'_>, scope: &Scope<'_>) -> Result<Option<Self>, String> {
         use Native::*;
-        if scope.custom.contains(call.name)
-            || scope.custom.contains("U")
-            || (scope.external && (!scope.standard || matches!(call.name, "ccz" | "cu1")))
-        {
+        if scope.custom.contains(call.name) || scope.custom.contains("U") || scope.external {
             return Ok(None);
         }
         let Some(mut gate) = Native::lookup(match call.name {
@@ -55,7 +52,9 @@ impl Operation {
                     if n < 1 {
                         return Err("control count must be positive".into());
                     }
-                    if n > 2 {
+                    // The 3.1 formula for negctrl(n) tests !(c1 && ... && cn).
+                    // Only explicit chains of negctrl test each bit separately.
+                    if n > 2 || (modifier == "negctrl" && n > 1) {
                         return Ok(None);
                     }
                     if modifier == "negctrl" {
@@ -218,6 +217,7 @@ impl<'a> Builder<'a> {
             spans: b.spans,
             single: b.single,
             builtins_only: !scope.standard && !b.uses_library,
+            pi_shadowed: !scope.constants.has_builtin_pi(),
             shadowed,
         });
     }
@@ -231,10 +231,6 @@ impl<'a> Builder<'a> {
         p: &mut Program,
     ) -> Result<(), String> {
         let width = args.iter().map(Vec::len).max().unwrap_or(0);
-        if args.iter().any(Vec::is_empty) {
-            self.finish(p, scope);
-            return Ok(());
-        }
         let Kind::Call(call) = &stmt.kind else {
             unreachable!()
         };
@@ -255,6 +251,18 @@ impl<'a> Builder<'a> {
             {
                 self.finish(p, scope);
                 return Ok(());
+            }
+        }
+        // Formal parameters cannot overlap each other, but the caller
+        // may pass a hardware qubit also named directly in the body.
+        if scope.in_subroutine {
+            let physical = local.contains_key(&0);
+            if physical && local.len() > 1 {
+                self.finish(p, scope);
+                return Ok(());
+            }
+            if !self.indices.is_empty() && self.indices.contains_key(&0) != physical {
+                self.finish(p, scope);
             }
         }
         if local.iter().any(|(id, index)| {
@@ -328,9 +336,18 @@ impl Program<'_> {
                 }
             }
             builder.finish(self, &scope);
+            let binding = match &stmt.kind {
+                Kind::Declare(d, _) => Some(d.name),
+                Kind::Constant(name, ..) | Kind::Alias(name, _) => Some(*name),
+                _ => None,
+            };
+            if let Some(name) = binding
+                && !declared.insert(name)
+            {
+                return Err(line_error(format!("duplicate declaration '{name}'")));
+            }
             match &stmt.kind {
                 Kind::Include("stdgates.inc") => scope.standard = true,
-                Kind::Include(_) => scope.external = true,
                 Kind::NativeCcz => {
                     if stmt.annotated
                         || !scope.standard
@@ -346,13 +363,19 @@ impl Program<'_> {
                 }
                 Kind::Constant(name, ty, s) => scope.constant(name, ty, s),
                 Kind::Declare(d, init) => {
-                    if !declared.insert(d.name) {
-                        return Err(line_error(format!("duplicate declaration '{}'", d.name)));
-                    }
+                    // Resolve the initializer in the enclosing environment.
+                    // The new binding can hide the measured register.
+                    let measured = match init {
+                        Some(q) => scope.resolve(q, true).map_err(&line_error)?,
+                        None => None,
+                    };
                     let n = scope.declare(d, stmt.span.start + 1).map_err(&line_error)?;
-                    if let Some(q) = init
-                        && let Some(qs) = scope.resolve(q, true).map_err(&line_error)?
-                    {
+                    if let Some(qs) = measured {
+                        if !scope.custom.contains("measure")
+                            && scope.register_width(d.name).is_some_and(|w| w != qs.len())
+                        {
+                            return Err(line_error("measurement size mismatch".into()));
+                        }
                         self.record_hardware(qs.iter().map(|(wire, _)| wire));
                         self.fixed.gates += qs.len();
                         self.fixed.depth += 1;
@@ -365,8 +388,12 @@ impl Program<'_> {
                 Kind::Alias(name, s) => scope.alias(name, s, self.v31).map_err(&line_error)?,
                 // Subroutine durations can be observed indirectly via other calls.
                 Kind::Subroutine(args, body) if !stmt.annotated && !self.observes_duration => {
-                    let mut inner = scope.clone();
+                    let mut inner = scope.subroutine();
+                    let mut formals = HashSet::new();
                     for (i, d) in args.iter().enumerate() {
+                        if !formals.insert(d.name) {
+                            return Err(line_error(format!("duplicate parameter '{}'", d.name)));
+                        }
                         inner
                             .declare(d, stmt.span.start + 1 + i)
                             .map_err(&line_error)?;
@@ -388,6 +415,7 @@ impl Program<'_> {
                     // place. Count native operations without changing syntax.
                     if let Some(qs) = scope.resolve(q, true).map_err(&line_error)? {
                         if let Kind::Measure(_, Some(c)) = &stmt.kind
+                            && !scope.custom.contains("measure")
                             && let Some(cs) = scope.resolve(c, false).map_err(&line_error)?
                             && cs.len() != qs.len()
                         {

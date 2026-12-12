@@ -1,0 +1,154 @@
+//! Version selection must preserve the legacy parser, serializer and errors.
+#[path = "support/mod.rs"]
+mod support;
+use support::Tzap;
+use tzap::{
+    circuit::Circuit,
+    optimize::{Options, PassName, optimize},
+    qasm3::{is_qasm3, parse},
+};
+
+fn cancel() -> Options {
+    Options {
+        passes: Some(vec![PassName::CancelGates]),
+        ..Default::default()
+    }
+}
+
+fn cli(source: &str) -> support::Run {
+    Tzap::new(&["-", "-q", "--passes", "CancelGates", "-o", "-"])
+        .stdin(source)
+        .run()
+}
+
+#[test]
+fn headerless_legacy_names_remain_legal_in_registers_and_gates() {
+    for name in [
+        "bit", "qubit", "ctrl", "angle", "delay", "duration", "for", "while", "pow", "int",
+        "input", "output", "switch", "def", "array", "box", "end", "const",
+    ] {
+        let src = format!("qreg {name}[2]; creg m[2]; h {name}; measure {name} -> m;");
+        assert!(Circuit::from_qasm(&src).is_ok(), "{src}");
+        assert!(!is_qasm3(&src), "{src}");
+    }
+    for s in [
+        "qreg bit[2]; creg m[2]; h bit; barrier bit; h bit; measure bit -> m; reset bit;",
+        "qreg q[2]; gate box(angle) a { rz(angle/2) a; } box(pi) q;",
+        "include \"qelib1.inc\"; qreg q[1]; /* $0 */ rz(1/2) q; // qubit x;",
+        "qreg q[3]; u3(pi,0,pi) q; crx(1/3) q[2],q[1]; cswap q[2],q[1],q[0];",
+    ] {
+        let expected = optimize(&Circuit::from_qasm(s).unwrap(), &cancel())
+            .unwrap()
+            .0
+            .to_qasm();
+        for source in [s.to_owned(), format!("// OPENQASM 3.1;\nOPENQASM 2.0; {s}")] {
+            assert_eq!(cli(&source).ok(&source).stdout, expected, "{source}");
+        }
+    }
+}
+
+#[test]
+fn explicit_versions_and_parser_errors_are_never_reinterpreted() {
+    for body in [
+        "qubit a;",
+        "if(c==1) x q[0];",
+        "include \"stdgates.inc\";",
+        "x q[1];",
+        "unknown q;",
+    ] {
+        let src = format!("OPENQASM 2.0; qreg q[1]; creg c[1]; {body}");
+        let error = Circuit::from_qasm(&src).unwrap_err();
+        let run = cli(&src).failed(&src);
+        assert!(
+            run.stdout.is_empty() && run.stderr.contains(&error),
+            "{}",
+            run.stderr
+        );
+    }
+    for src in [
+        "OPENQASM 3.0; {}",
+        "OPENQASM 3.2;",
+        "OPENQASM 4.0;",
+        "OPENQASM 3.1; qubit q; x q[2];",
+    ] {
+        assert!(cli(src).failed(src).stdout.is_empty());
+    }
+}
+
+#[test]
+fn same_spelling_has_different_division_semantics_by_version() {
+    let body = "qreg q[1]; rz(1/2) q[0];";
+    for version in ["", "OPENQASM 2.0; "] {
+        let src = format!("{version}{body}");
+        let flat = Circuit::from_qasm(&cli(&src).ok(&src).stdout).unwrap();
+        assert_eq!(flat.gates()[0].angle().unwrap().to_f64_exact(), Some(0.5));
+    }
+    for version in ["3", "3.0", "3.1"] {
+        let src = format!("OPENQASM {version}; {body}");
+        let program = parse(&src).unwrap();
+        assert!(
+            program.regions().next().unwrap().gates()[0]
+                .angle()
+                .unwrap()
+                .is_zero()
+        );
+        assert!(
+            cli(&src)
+                .ok(&src)
+                .stdout
+                .starts_with(&format!("OPENQASM {version};"))
+        );
+    }
+}
+
+#[test]
+fn source_context_controls_whether_gates_can_be_reemitted() {
+    let header = "OPENQASM 3.1; include \"stdgates.inc\"; ";
+    for body in [
+        "qubit q; include \"hardware.inc\"; h q; h q;",
+        "qubit q; h q; h q; include \"pulses.inc\";",
+        "qubit q; const float a=pi/4; if (true) { float pi=0.0; h q; h q; rx(a) q; }",
+        "def f(qubit q) { h q; h q; } qubit r; duration t = durationof({ f(r); });",
+    ] {
+        let src = format!("{header}{body}");
+        assert_eq!(parse(&src).unwrap().optimize(&cancel()).unwrap().qasm, src);
+    }
+    let src = format!("{header}/* durationof */ def f(qubit q) {{ h q; h q; }}");
+    assert_eq!(
+        parse(&src).unwrap().optimize(&cancel()).unwrap().qasm,
+        src.replace("h q; h q;", "")
+    );
+}
+
+#[test]
+fn serialized_coefficients_remain_native_and_exact_after_reparsing() {
+    for expr in [
+        "1e-30",
+        "1e25",
+        "pi/7+0.1",
+        "-2.0/9",
+        "1e-21*pi",
+        "0.5*pi-1e-24",
+    ] {
+        let s = format!("OPENQASM 3.1; include \"stdgates.inc\"; qubit q; h q; h q; rx({expr}) q;");
+        let before = parse(&s).unwrap();
+        let out = before.optimize(&cancel()).unwrap().qasm;
+        assert!(!out.contains("h q"), "{out}");
+        let after = parse(&out).unwrap();
+        assert_eq!(after.gate_count(), 1, "{out}");
+        assert_eq!(
+            &before.regions().next().unwrap().gates()[2..],
+            after.regions().next().unwrap().gates(),
+            "{out}"
+        );
+    }
+}
+
+#[test]
+fn unprintable_denominator_keeps_the_entire_original_run() {
+    let s =
+        "OPENQASM 3.1; qubit q; x q; x q; reset q; h q; h q; z q; rx(1e-320) q; reset q; x q; x q;";
+    let out = parse(s).unwrap().optimize(&cancel()).unwrap();
+    assert_eq!(out.qasm, s.replace("x q; x q;", ""));
+    assert_eq!(out.report.output.gates, 6);
+}

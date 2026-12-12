@@ -35,6 +35,7 @@ def _optimize_qasm(
         tuple[int, int, int, int, int],
         tuple[int, int, int, int, int],
         tuple[int, int, int, int, int, int, bool, int, int, float | None],
+        bool,
     ],
 ]: ...
 def _sdk_qasm(qasm: str) -> str: ...

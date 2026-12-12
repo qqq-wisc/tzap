@@ -23,6 +23,7 @@ struct Region {
     spans: Vec<Range<usize>>,
     single: bool,
     builtins_only: bool,
+    pi_shadowed: bool,
     shadowed: GateSet,
 }
 
@@ -53,7 +54,11 @@ pub fn is_qasm3(source: &str) -> bool {
     if let Ok(version) = qasm::version(source, true) {
         return version.split('.').next() == Some("3");
     }
-    qasm::distinctive(source, true).is_ok()
+    // Legacy identifiers can also be 3.x keywords (e.g. qreg bit[1]).
+    // Probe the flat parser only when there is no header and a marker.
+    // The legacy parser ignores the contents of barriers, including $0.
+    (source.contains('$') && qasm::hardware_operand(source, true).is_ok())
+        || (qasm::distinctive(source, true).is_ok() && crate::qasm::parse(source).is_err())
 }
 
 /// Parse a program. An absent version selects 3.1. A bare major version means 3.0.
@@ -77,14 +82,21 @@ pub fn parse(source: &str) -> Result<Program<'_>, String> {
         fixed: Metrics::default(),
         fixed_set: GateSet::EMPTY,
         v31,
-        observes_duration: source.contains("durationof"),
+        observes_duration: source.contains("durationof")
+            && qasm::observes_duration(source, v31).is_ok(),
         budget: crate::qasm::ParseLimits::default().expanded_gates,
     };
     // A defcal can change the meaning of an otherwise standard invocation.
     let mut scope = wires::Scope::default();
     for s in &block {
-        if let Kind::Calibration(name) = s.kind {
-            scope.custom.insert(name);
+        match s.kind {
+            Kind::Calibration(name) => {
+                scope.custom.insert(name);
+            }
+            // Unresolved includes may supply calibrations, even for
+            // otherwise standard gates used before the include.
+            Kind::Include(name) if name != "stdgates.inc" => scope.external = true,
+            _ => {}
         }
     }
     p.lower(&block, scope, true)?;
@@ -137,20 +149,21 @@ impl Program<'_> {
         for r in &self.regions {
             let (result, report) = optimize::optimize_with(&r.circuit, options, observer)?;
             accumulate(&mut input, &r.circuit);
-            // A replacement must never accidentally invoke a custom gate.
-            let result = if result.gate_set().intersection(r.shadowed).is_empty()
-                && (!r.builtins_only || result.gates().iter().all(|g| builtin(g).is_some()))
+            // Commit a rewrite only if every new statement can be expressed
+            // with the names and numeric literals available in this scope.
+            let checkpoint = text.len();
+            let result = if r.circuit.gates() == result.gates()
+                || r.replace(self.source, &mut cursor, &result, &mut text)
+                    .is_some()
             {
                 merge(&mut numerical, report.numerical);
                 &result
             } else {
+                text.truncate(checkpoint);
                 &r.circuit
             };
             accumulate(&mut output, result);
             gate_set = gate_set.union(result.gate_set());
-            if r.circuit.gates() != result.gates() {
-                r.replace(self.source, &mut cursor, result, &mut text);
-            }
         }
         text.push_str(&self.source[cursor..]);
         Ok(Output {
@@ -196,7 +209,16 @@ fn merge(a: &mut NumericalReport, b: NumericalReport) {
 }
 
 impl Region {
-    fn replace(&self, source: &str, cursor: &mut usize, c: &Circuit, out: &mut String) {
+    fn replace(
+        &self,
+        source: &str,
+        cursor: &mut usize,
+        c: &Circuit,
+        out: &mut String,
+    ) -> Option<()> {
+        if !c.gate_set().intersection(self.shadowed).is_empty() {
+            return None;
+        }
         let start = self.spans[0].start;
         out.push_str(&source[*cursor..start]);
         let wrap = self.single && c.gates().len() != 1;
@@ -228,26 +250,33 @@ impl Region {
             }
             prev = span.end;
         }
-        let indent = source[..start]
-            .rsplit_once('\n')
-            .map_or("", |(_, line)| line);
-        let indent = if indent.trim().is_empty() { indent } else { "" };
+        // Look back only through indentation. Repeatedly finding the
+        // beginning of a long, single-line program would be quadratic.
+        let prefix = &source[..start];
+        let line = prefix.trim_end_matches([' ', '\t']);
+        let indent = if line.is_empty() || line.ends_with(['\n', '\r']) {
+            &prefix[line.len()..]
+        } else {
+            ""
+        };
         for (i, gate) in c.gates().iter().enumerate() {
             if i != 0 {
                 out.push('\n');
                 out.push_str(indent)
             }
-            self.emit(gate, out);
+            self.emit(gate, out)?;
         }
         if wrap {
             out.push_str(" }")
         }
         *cursor = prev;
+        Some(())
     }
 
-    fn emit(&self, gate: &Gate, out: &mut String) {
+    fn emit(&self, gate: &Gate, out: &mut String) -> Option<()> {
+        let start = out.len();
         if self.builtins_only {
-            out.push_str(&builtin(gate).expect("checked before replacing the region"));
+            out.push_str(&builtin(gate)?);
         } else {
             // stdgates.inc has no ccz declaration.
             out.push_str(if gate.kind() == GateKind::Ccz {
@@ -256,8 +285,12 @@ impl Region {
                 gate.kind().name()
             });
             if let Some(a) = gate.angle() {
-                write!(out, "({})", parameter(a)).unwrap()
+                write!(out, "({})", parameter(a)?).unwrap()
             }
+        }
+        // A pass may introduce pi even if the input never used that name.
+        if self.pi_shadowed && out[start..].contains("pi") {
+            return None;
         }
         let (arity, ids) = qubit_operands(gate);
         for (i, &id) in ids[..arity].iter().enumerate() {
@@ -265,13 +298,40 @@ impl Region {
             out.push_str(&self.names[id as usize]);
         }
         out.push(';');
+        Some(())
     }
 }
 
-// Scalar Display uses rational coefficients. Promote the numerator to
-// avoid OpenQASM integer division. Its power operator is **, not XOR.
-fn parameter(angle: &crate::angle::Angle) -> String {
-    angle.to_string().replace('/', ".0/").replace('^', "**")
+// Render rational coefficients as floating-point expressions, so division
+// cannot truncate. Only affine combinations of pi reach the frontend.
+fn parameter(angle: &crate::angle::Angle) -> Option<String> {
+    fn coefficient(r: crate::symbolic_angle::Rational) -> Option<String> {
+        if let Some((n, d)) = r.as_small() {
+            return Some(if d == 1 {
+                format!("{n}.0")
+            } else {
+                format!("({n}.0/{d}.0)")
+            });
+        }
+        // A small decimal like 1e-320 would produce an infinite denominator
+        // in binary64. Keep the original expression in such cases.
+        let r = r.to_big_rational();
+        if r.numer().bits() > 1023 || r.denom().bits() > 1023 {
+            return None;
+        }
+        Some(format!("({}.0/{}.0)", r.numer(), r.denom()))
+    }
+    let (p, q) = angle.affine_coefficients()?;
+    if p.is_zero() {
+        return coefficient(q);
+    }
+    let pi = format!("({}*pi)", coefficient(p)?);
+    if q.is_zero() {
+        return Some(pi);
+    }
+    let expr = format!("({pi}+{})", coefficient(q)?);
+    // Apply the same optional evaluation budget on the next read.
+    (value::eval(&expr, &Default::default())?.angle()?.eq(angle)).then_some(expr)
 }
 
 // A valid program using only U and gphase need not import stdgates.inc.
@@ -288,10 +348,10 @@ fn builtin(gate: &Gate) -> Option<String> {
         Gate::t(_) => "U(0,0,pi/4)".into(),
         Gate::tdg(_) => "U(0,0,-pi/4)".into(),
         Gate::sx(_) => "U(pi/2,-pi/2,pi/2)".into(),
-        Gate::rz(a, _) | Gate::p(a, _) => format!("U(0,0,{})", parameter(a)),
-        Gate::ry(a, _) => format!("U({},0,0)", parameter(a)),
-        Gate::rx(a, _) => format!("U({},-pi/2,pi/2)", parameter(a)),
-        Gate::cp { lambda, .. } => format!("ctrl(2) @ gphase({})", parameter(lambda)),
+        Gate::rz(a, _) | Gate::p(a, _) => format!("U(0,0,{})", parameter(a)?),
+        Gate::ry(a, _) => format!("U({},0,0)", parameter(a)?),
+        Gate::rx(a, _) => format!("U({},-pi/2,pi/2)", parameter(a)?),
+        Gate::cp { lambda, .. } => format!("ctrl(2) @ gphase({})", parameter(lambda)?),
         Gate::cz { .. } => "ctrl(2) @ gphase(pi)".into(),
         _ => return None,
     })

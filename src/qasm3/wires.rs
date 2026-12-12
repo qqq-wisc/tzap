@@ -25,8 +25,15 @@ struct Register<'a> {
     id: usize,
     width: usize,
     scalar: bool,
-    quantum: bool,
     alias: Option<Arc<[Wire<'a>]>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Storage {
+    Classical,
+    Constant,
+    Quantum,
+    Unknown,
 }
 
 #[derive(Clone, Default)]
@@ -35,27 +42,54 @@ pub(super) struct Scope<'a> {
     pub custom: HashSet<&'a str>,
     pub external: bool,
     pub standard: bool,
+    pub in_subroutine: bool,
     registers: HashMap<&'a str, Register<'a>>,
     loops: HashSet<&'a str>,
-    unknown: HashSet<&'a str>,
+    // Even when a register's width or alias is opaque, its type is known.
+    storage: HashMap<&'a str, Storage>,
 }
 
 pub(super) type Lanes<'a> = Vec<(Wire<'a>, String)>;
 
 impl<'a> Scope<'a> {
-    fn shadow(&mut self, name: &'a str) {
+    // A subroutine inherits global constants and operations. Mutable
+    // storage, including qubit registers, must be passed explicitly.
+    pub fn subroutine(&self) -> Self {
+        Self {
+            constants: self.constants.clone(),
+            custom: self.custom.clone(),
+            external: self.external,
+            standard: self.standard,
+            in_subroutine: true,
+            // Not every constant can be evaluated (e.g. bit strings).
+            // Its name remains available to classical aliases.
+            storage: self
+                .storage
+                .iter()
+                .filter_map(|(&name, &kind)| (kind == Storage::Constant).then_some((name, kind)))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    fn shadow(&mut self, name: &'a str, kind: Storage) {
         self.registers.remove(name);
         self.loops.remove(name);
         self.constants.remove(name);
-        self.unknown.insert(name);
+        self.storage.insert(name, kind);
+        // A pass might synthesize a gate whose spelling is hidden in
+        // this scope, even though the input never called that gate.
+        if crate::qasm::Native::lookup(name).is_some() {
+            self.custom.insert(name);
+        }
     }
     pub fn loop_variable(&mut self, name: &'a str) {
-        self.shadow(name);
+        self.shadow(name, Storage::Classical);
         self.loops.insert(name);
     }
     pub fn constant(&mut self, name: &'a str, ty: &str, s: &str) {
         let value = value::bind(ty, s, &self.constants);
-        self.shadow(name);
+        self.shadow(name, Storage::Constant);
         if let Some(x) = value {
             self.constants.insert(name, x);
         }
@@ -67,7 +101,14 @@ impl<'a> Scope<'a> {
             Some(s) => integer(s, &self.constants),
             None => Some(1),
         };
-        self.shadow(d.name);
+        self.shadow(
+            d.name,
+            if quantum {
+                Storage::Quantum
+            } else {
+                Storage::Classical
+            },
+        );
         if !quantum && !matches!(d.ty, "bit" | "creg") {
             return Ok(0);
         }
@@ -75,29 +116,43 @@ impl<'a> Scope<'a> {
         if width <= 0 {
             return Err(format!("invalid size for {}", d.name));
         }
-        let width = width as usize;
+        let width = usize::try_from(width).map_err(|_| format!("size too large for {}", d.name))?;
         self.registers.insert(
             d.name,
             Register {
                 id,
                 width,
                 scalar: d.size.is_none(),
-                quantum,
                 alias: None,
             },
         );
         Ok(if quantum { width } else { 0 })
     }
 
+    pub fn register_width(&self, name: &str) -> Option<usize> {
+        self.registers.get(name).map(|r| r.width)
+    }
+
     pub fn alias(&mut self, name: &'a str, s: &'a str, v31: bool) -> Result<(), String> {
         let mut wires = Vec::new();
+        let mut scalar = false;
+        let mut kind = Storage::Unknown;
         if let Ok(ops) = qasm::alias(s, v31) {
+            scalar = matches!(ops.as_slice(), [op] if self.is_scalar(op));
+            // Concatenation keeps the storage type. Classical aliases can
+            // be the target of a measurement or the iterable in a for-loop.
+            if let Some(k) = ops.iter().find_map(|op| self.storage.get(op.name)) {
+                kind = if *k == Storage::Constant {
+                    Storage::Classical
+                } else {
+                    *k
+                };
+            }
             for op in ops {
-                if !self.registers.get(op.name).is_some_and(|r| r.quantum) {
-                    wires.clear();
-                    break;
+                if op.name.starts_with('$') {
+                    return Err("physical qubits cannot be aliased".into());
                 }
-                let Some(lanes) = self.resolve(&op, true)? else {
+                let Some(lanes) = self.resolve(&op, kind == Storage::Quantum)? else {
                     wires.clear();
                     break;
                 };
@@ -107,16 +162,19 @@ impl<'a> Scope<'a> {
                 }
             }
         }
-        self.shadow(name);
+        self.shadow(name, kind);
         // A dynamic alias snapshots its index at declaration time.
         if !wires.is_empty() && wires.iter().all(|w| matches!(w.1, Index::Fixed(_))) {
+            let mut distinct = HashSet::new();
+            if wires.iter().any(|w| !distinct.insert(*w)) {
+                return Err(format!("overlapping operands in alias '{name}'"));
+            }
             self.registers.insert(
                 name,
                 Register {
                     id: 0,
                     width: wires.len(),
-                    scalar: wires.len() == 1,
-                    quantum: true,
+                    scalar,
                     alias: Some(wires.into()),
                 },
             );
@@ -139,15 +197,21 @@ impl<'a> Scope<'a> {
             let Ok(n) = n.parse() else { return Ok(None) };
             return Ok(Some(vec![(Wire(0, Index::Fixed(n)), name.to_string())]));
         }
-        let Some(r) = self.registers.get(name) else {
-            if self.external || self.unknown.contains(name) {
+        let Some(&kind) = self.storage.get(name) else {
+            if self.external {
                 return Ok(None);
             }
             return Err(format!("unknown operand '{name}'"));
         };
-        if r.quantum != quantum {
+        if kind == Storage::Unknown {
+            return Ok(None);
+        }
+        if (kind == Storage::Quantum) != quantum {
             return Err(format!("wrong operand type for '{name}'"));
         }
+        let Some(r) = self.registers.get(name) else {
+            return Ok(None);
+        };
         if op.indices.len() > 1 {
             return Ok(None);
         }
@@ -168,9 +232,12 @@ impl<'a> Scope<'a> {
             }
             (0..r.width as i64).collect()
         };
+        if indices.is_empty() {
+            return Err(format!("empty index set for '{name}'"));
+        }
         let mut out = Vec::with_capacity(indices.len());
         for i in indices {
-            if i < 0 || i as usize >= r.width {
+            if i < 0 || i >= r.width as i64 {
                 return Err(format!("index {i} out of bounds for '{name}'"));
             }
             let w = match &r.alias {
@@ -188,21 +255,29 @@ impl<'a> Scope<'a> {
     }
 
     fn indices(&self, s: &str, width: usize) -> Result<Option<Vec<i64>>, String> {
+        let s = s.strip_suffix(',').unwrap_or(s).trim_end();
         let number = |s: &str| integer(s.trim(), &self.constants);
+        // Negative indices count from the end of the *view*. Translate
+        // endpoints before walking a range, but never translate its stride.
+        let index = |s: &str| {
+            let n = number(s)?;
+            Some(if n < 0 { width as i64 + n } else { n })
+        };
         if let Some(set) = s.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
             return Ok(set
                 .trim_end()
                 .trim_end_matches(',')
                 .split(',')
-                .map(number)
+                .map(index)
                 .collect());
         }
         if !s.contains(':') {
-            return Ok(number(s).map(|i| vec![i]));
+            return Ok(index(s).map(|i| vec![i]));
         }
         let parts: Vec<_> = s.split(':').map(str::trim).collect();
         let (a, step, b) = match parts.as_slice() {
             [a, b] => (*a, Some(1), *b),
+            [a, "", b] => (*a, Some(1), *b),
             [a, step, b] => (*a, number(step), *b),
             _ => return Ok(None),
         };
@@ -214,12 +289,12 @@ impl<'a> Scope<'a> {
         let start = if a.is_empty() {
             Some(if step > 0 { 0 } else { last })
         } else {
-            number(a)
+            index(a)
         };
         let end = if b.is_empty() {
             Some(if step > 0 { last } else { 0 })
         } else {
-            number(b)
+            index(b)
         };
         let (Some(mut i), Some(end)) = (start, end) else {
             return Ok(None);

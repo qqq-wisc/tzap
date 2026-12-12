@@ -125,10 +125,16 @@ def optimize_qasm(
         superopt_murm_entries=superopt_murm_entries,
         superopt_gates=superopt_gates,
     )
+    if raw_report[4]:
+        numerical = NumericalReport(
+            *raw_report[3], synthesis_error_scope="accepted_angle_per_gate_execution"
+        )
+    else:
+        numerical = NumericalReport(*raw_report[3])
     report = OptimizationReport(
         input=_metrics(raw_report[0]),
         baseline=_metrics(raw_report[1]),
         output=_metrics(raw_report[2]),
-        numerical=NumericalReport(*raw_report[3]),
+        numerical=numerical,
     )
     return OptimizationResult(optimized, report)

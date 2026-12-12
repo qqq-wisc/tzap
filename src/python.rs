@@ -31,7 +31,7 @@ type RawNumerical = (
     usize,
     Option<f64>,
 );
-type RawReport = (RawMetrics, RawMetrics, RawMetrics, RawNumerical);
+type RawReport = (RawMetrics, RawMetrics, RawMetrics, RawNumerical, bool);
 
 fn raw_metrics(metrics: Metrics) -> RawMetrics {
     (
@@ -43,7 +43,7 @@ fn raw_metrics(metrics: Metrics) -> RawMetrics {
     )
 }
 
-fn raw_report(report: Report) -> RawReport {
+fn raw_report(report: Report, is_program: bool) -> RawReport {
     (
         raw_metrics(report.input),
         raw_metrics(report.baseline),
@@ -60,6 +60,7 @@ fn raw_report(report: Report) -> RawReport {
             report.numerical.failed_certifications,
             report.numerical.certified_error_bound,
         ),
+        is_program,
     )
 }
 
@@ -184,14 +185,14 @@ fn _optimize_qasm(
         let result = py
             .detach(|| program.optimize(&options))
             .map_err(|error| OptimizationError::new_err(error.to_string()))?;
-        return Ok((result.qasm, raw_report(result.report)));
+        return Ok((result.qasm, raw_report(result.report, true)));
     }
     let circuit = Circuit::from_qasm(qasm).map_err(QasmError::new_err)?;
     let (optimized, report) = py
         .detach(|| optimize(&circuit, &options))
         .map_err(|error| OptimizationError::new_err(error.to_string()))?;
     let output = optimized.to_qasm();
-    Ok((output, raw_report(report)))
+    Ok((output, raw_report(report, false)))
 }
 
 /// Convert native output without collapsing mixed angles into SDK floats.

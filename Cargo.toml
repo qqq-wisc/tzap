@@ -36,6 +36,7 @@ num-traits = "0.2"
 dashu-float = "=0.4.3"
 dashu-int = "0.4"
 peg = "0.8.5"
+unicode-general-category = "1"
 
 [features]
 python = ["dep:pyo3"]
