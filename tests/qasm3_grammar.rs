@@ -1,16 +1,16 @@
 //! Exercise the syntax families in spec/v3.1.0/source/grammar through the
 //! public frontend, including serialization, reparsing and version dispatch.
 use tzap::{
-    optimize::{Options, PassName},
+    optimize::{Level, Options},
     qasm3::{is_qasm3, parse},
 };
 
-fn cancel(source: &str) -> String {
+fn optimize_o3(source: &str) -> String {
     let p = parse(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
     assert_eq!(p.source(), source);
     let output = p
         .optimize(&Options {
-            passes: Some(vec![PassName::CancelGates]),
+            level: Level::O3,
             ..Default::default()
         })
         .unwrap()
@@ -21,7 +21,7 @@ fn cancel(source: &str) -> String {
 
 fn preserved(body: &str) {
     let source = format!("OPENQASM 3.1;\n{body}");
-    assert_eq!(cancel(&source), source);
+    assert_eq!(optimize_o3(&source), source);
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn dispatch_legacy_registers_and_headerless_features() {
         "/* OPENQASM 2.0; */ OPENQASM 3.1;",
     ] {
         assert!(is_qasm3(source), "{source}");
-        parse(source).unwrap_or_else(|e| panic!("{e}\n{source}"));
+        assert_eq!(optimize_o3(source), source);
     }
 }
 
@@ -67,7 +67,7 @@ fn versions_and_reserved_words() {
         let header = format!("\u{feff}// v\r\nOPENQASM {version};");
         let source = format!("{header} qubit switch; bit case; int default;");
         assert!(is_qasm3(&source));
-        assert_eq!(cancel(&source), source);
+        assert_eq!(optimize_o3(&source), source);
         for body in ["{ int i; }", "switch(1) { case 1 {} }"] {
             assert!(parse(&format!("{header} {body}")).is_err());
         }
@@ -237,7 +237,7 @@ fn duration_detection_uses_tokens() {
     ] {
         let prefix = format!("OPENQASM 3.1; {preamble}def f(qubit q) {{ ");
         assert_eq!(
-            cancel(&format!("{prefix}x q; x q; }}")),
+            optimize_o3(&format!("{prefix}x q; x q; }}")),
             format!("{prefix} }}")
         );
     }

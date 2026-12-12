@@ -124,12 +124,17 @@ def test_all_paths_preserve_feedback_and_unitaries(level):
                 continue
             a = Operator(loads(HEADER + original))
             b = Operator(loads(HEADER + optimized))
-            assert a.equiv(b), (original, optimized)
+            assert a.equiv(b, atol=1e-11, rtol=1e-11), (original, optimized)
 
 
-def test_classical_parameters_and_legacy_integer_division():
+@pytest.mark.parametrize(
+    "options", [{"passes": ["CancelGates"]}, {"level": "O3"}], ids=["cancel", "O3"]
+)
+def test_classical_parameters_and_legacy_integer_division(options):
     for header in ["", "OPENQASM 2.0;"]:
-        result = tzap.optimize_qasm(header + "qreg bit[1]; rz(1/2) bit;", level="O1")
+        result = tzap.optimize_qasm(
+            header + "qreg bit[1]; rz(1/2) bit;", level=options.get("level", "O1")
+        )
         assert "rz((1/2))" in result.qasm
         assert "per_input_gate" in result.report.numerical.synthesis_error_scope
     rng = random.Random(31)
@@ -145,7 +150,7 @@ def test_classical_parameters_and_legacy_integer_division():
         rx(a/b) q[0]; ry(a%b) q[1]; rz(theta*3) q[2];
         """
         )
-        result = tzap.optimize_qasm(source, passes=["CancelGates"])
+        result = tzap.optimize_qasm(source, **options)
         quotient = int(n / m)
         expected = (
             HEADER
@@ -159,12 +164,15 @@ def test_classical_parameters_and_legacy_integer_division():
             if isinstance(s, ast.QuantumGate)
         )
         assert not any(name in body for name in ("a /", "a %", "theta", "h q"))
-        assert Operator(loads(expected)).equiv(Operator(loads(HEADER + body))), (
-            result.qasm
-        )
+        assert Operator(loads(expected)).equiv(
+            Operator(loads(HEADER + body)), atol=1e-11, rtol=1e-11
+        ), result.qasm
 
 
-def test_modifiers_and_relative_phase():
+@pytest.mark.parametrize(
+    "options", [{"passes": ["CancelGates"]}, {"level": "O3"}], ids=["cancel", "O3"]
+)
+def test_modifiers_and_relative_phase(options):
     # H,H forces serialization even for a lone controlled rotation. A global
     # phase of its target operation is observable on the control qubit.
     header = 'OPENQASM 3.1; include "stdgates.inc"; qubit a; qubit b; qubit c; '
@@ -184,26 +192,28 @@ def test_modifiers_and_relative_phase():
         "ctrl @ U(pi/2,0,pi) a,b;",
     ]:
         source = header + "h a; h a; " + operation
-        output = tzap.optimize_qasm(source, passes=["CancelGates"]).qasm
+        output = tzap.optimize_qasm(source, **options).qasm
         assert "h a; h a;" not in output
         assert Operator(loads(source)).equiv(
             Operator(loads(output)), atol=1e-11, rtol=1e-11
         ), (source, output)
 
 
-def test_large_intermediates_and_emitted_fractions_preserve_control_phase():
+@pytest.mark.parametrize("level", ["O1", "O3"])
+def test_large_intermediates_and_emitted_fractions_preserve_control_phase(level):
     for expression in [
         "9007199254740992.0 + 1.0 - 9007199254740992.0",
         "(pi + pi/18014398509481984 - pi)*18014398509481984",
         "1000000000000000.1",
     ]:
         src = HEADER + f"h q[0]; h q[0]; crz({expression}) q[0], q[1];"
-        out = tzap.optimize_qasm(src, level="O1").qasm
+        out = tzap.optimize_qasm(src, level=level).qasm
         assert "h q[0]" not in out
         assert Operator(loads(src)).equiv(Operator(loads(out)), atol=1e-11, rtol=1e-11)
 
 
-def test_negative_control_power_uses_the_zero_control_subspace():
+@pytest.mark.parametrize("level", ["O1", "O3"])
+def test_negative_control_power_uses_the_zero_control_subspace(level):
     import numpy as np
 
     header = 'OPENQASM 3.1; include "stdgates.inc"; qubit a; qubit b; '
@@ -213,7 +223,88 @@ def test_negative_control_power_uses_the_zero_control_subspace():
     for gate, ticks in [("s", 2), ("sdg", -2), ("t", 1), ("tdg", -1), ("p(pi/4)", 1)]:
         for n in [-3, -2, -1, 1, 2, 3]:
             src = header + f"h b; h b; pow({n}) @ negctrl @ {gate} a,b;"
-            out = tzap.optimize_qasm(src, level="O1").qasm
+            out = tzap.optimize_qasm(src, level=level).qasm
             phase = np.exp(1j * ticks * n * np.pi / 4)
             expected = Operator(np.diag([1, 1, phase, 1]))
             assert expected.equiv(Operator(loads(out)), atol=1e-11, rtol=1e-11), out
+
+
+# All gates from the 3.1 standard library, including the compatibility names.
+# Use nontrivial angles and different control/target orders.
+@pytest.mark.parametrize(
+    "operation",
+    [
+        *(
+            f"{gate} q[0]"
+            for gate in ["x", "y", "z", "h", "s", "sdg", "t", "tdg", "sx", "id"]
+        ),
+        *(f"{gate}(pi/5) q[1]" for gate in ["p", "rx", "ry", "rz", "phase", "u1"]),
+        *(f"{gate} q[2],q[0]" for gate in ["cx", "cy", "cz", "ch", "swap", "CX"]),
+        *(f"{gate}(-pi/3) q[0],q[1]" for gate in ["cp", "crx", "cry", "crz", "cphase"]),
+        "cu(pi/2,-pi/4,pi/8,pi/3) q[2],q[0]",
+        "ccx q[2],q[0],q[1]",
+        "cswap q[1],q[0],q[2]",
+        "u2(0.3,-0.7) q[1]",
+        "u3(-0.5,0.3,0.7) q[1]",
+        "U(-0.5,0.3,0.7) q[1]",
+        "gphase(pi/5)",
+        "ctrl(2) @ z q[0],q[2],q[1]",
+    ],
+)
+def test_o3_standard_gate_operators(operation):
+    source = HEADER + f"h q[1]; h q[1]; {operation};"
+    output = tzap.optimize_qasm(source, level="O3").qasm
+    assert "h q[1]; h q[1];" not in output
+    assert Operator(loads(source)).equiv(
+        Operator(loads(output)), atol=1e-11, rtol=1e-11
+    ), output
+
+
+@pytest.mark.parametrize(
+    ("alias", "operation", "expanded"),
+    [
+        ("", "x q;", "x q[0]; x q[1]; x q[2];"),
+        ("", "cx q[0],q[1:2];", "cx q[0],q[1]; cx q[0],q[2];"),
+        ("", "x q[2:-1:0];", "x q[2]; x q[1]; x q[0];"),
+        ("let a = q[{2,0}];", "cx a[0],a[1];", "cx q[2],q[0];"),
+        ("let a = q[1:2] ++ q[0:0];", "ccx a[1],a[0],a[2];", "ccx q[2],q[1],q[0];"),
+    ],
+)
+def test_o3_register_views_and_broadcasts(alias, operation, expanded):
+    # Spell out the input operator. Some importers treat descending slices
+    # ending at zero as empty and have different rules for scalar aliases.
+    prefix = HEADER + alias
+    output = tzap.optimize_qasm(
+        prefix + "h q[1]; h q[1]; " + operation, level="O3"
+    ).qasm
+    assert output.startswith(prefix)
+    gates = output[len(prefix) :]
+    assert "h q[1]" not in gates
+    assert Operator(loads(HEADER + expanded)).equiv(
+        Operator(loads(output)), atol=1e-11, rtol=1e-11
+    ), output
+
+
+@pytest.mark.parametrize("theta", ["0", "pi/7", "-1.75", "2*pi"])
+def test_o3_runtime_angle_and_controlled_custom_gate(theta):
+    declaration = "input float[64] theta;"
+    source = (
+        HEADER
+        + declaration
+        + """
+        gate phased(a) w { gphase(a); h w; h w; x w; }
+        h q[1]; h q[1]; rz(theta) q[2];
+        t q[0]; t q[0]; ctrl @ phased(theta) q[0], q[1];
+        x q[2]; x q[2];
+    """
+    )
+    output = tzap.optimize_qasm(source, level="O3").qasm
+    assert declaration in output and "rz(theta)" in output
+    assert "h q[1]" not in output and "x q[2]" not in output
+    # Bind the run-time input after optimization. The global phase in the
+    # gate definition becomes a relative phase when the control is added.
+    bound = output.replace(declaration, "").replace("theta", theta)
+    reference = HEADER + f"rz({theta}) q[2]; s q[0]; p({theta}) q[0]; cx q[0],q[1];"
+    assert Operator(loads(reference)).equiv(
+        Operator(loads(bound)), atol=1e-11, rtol=1e-11
+    ), output

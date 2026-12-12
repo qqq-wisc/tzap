@@ -13,7 +13,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="tzap", description="fast Clifford+T/Rz circuit optimizer"
     )
-    parser.add_argument("input", help="input OpenQASM 2.0 file")
+    parser.add_argument("input", help="input OpenQASM 2.0, 3.0, or 3.1 file")
     parser.add_argument("output_positional", nargs="?", help=argparse.SUPPRESS)
     parser.add_argument("-o", "--output", help="write optimized QASM to this file")
     levels = parser.add_mutually_exclusive_group()

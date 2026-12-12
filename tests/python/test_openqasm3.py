@@ -33,7 +33,8 @@ def test_invalid_program_and_valid_legacy_input():
     assert output.qasm.startswith("OPENQASM 2.0;")
 
 
-def test_independent_qiskit_operator_oracle():
+@pytest.mark.parametrize("level", ["O1", "O3"])
+def test_independent_qiskit_operator_oracle(level):
     """Optional interoperability check with the reference parser and Qiskit."""
     pytest.importorskip("qiskit_qasm3_import")
     from qiskit.qasm3 import loads
@@ -63,8 +64,10 @@ def test_independent_qiskit_operator_oracle():
     for _ in range(24):
         source = HEADER + "qubit a; qubit b; qubit c; h c; h c;\n"
         source += "\n".join(rng.choices(gates, k=24))
-        output = tzap.optimize_qasm(source, level="O1", fixpoint=True).qasm
-        assert Operator(loads(source)).equiv(Operator(loads(output))), (source, output)
+        output = tzap.optimize_qasm(source, level=level, fixpoint=True).qasm
+        assert Operator(loads(source)).equiv(
+            Operator(loads(output)), atol=1e-11, rtol=1e-11
+        ), (source, output)
 
 
 def test_unresolved_include_names_the_file_and_line():

@@ -48,6 +48,29 @@ def test_module_help():
     assert "--superopt-gates" in completed.stdout
 
 
+def test_module_optimizes_openqasm31_at_o3(tmp_path):
+    source = tmp_path / "feedback.qasm"
+    output = tmp_path / "output.qasm"
+    program = """OPENQASM 3.1;
+include "stdgates.inc";
+input angle θ;
+qubit q;
+bit b = measure q;
+if (b) { h q; h q; rz(θ) q; }
+else { x q; barrier q; x q; }
+"""
+    source.write_text(program, encoding="utf-8")
+    completed = run_module(source, "-O3", "-o", output)
+    assert completed.returncode == 0, completed.stderr
+    assert output.read_text(encoding="utf-8") == program.replace("h q; h q;", "")
+
+    source.write_text(program + 'include "missing.inc";', encoding="utf-8")
+    rejected = run_module(source, "-O3", "-o", output)
+    assert rejected.returncode != 0
+    assert "missing.inc" in rejected.stderr
+    assert output.read_text(encoding="utf-8") == program.replace("h q; h q;", "")
+
+
 def test_module_optimizes_to_output_flag(tmp_path):
     source = tmp_path / "input.qasm"
     output = tmp_path / "output.qasm"

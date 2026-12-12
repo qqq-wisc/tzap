@@ -138,9 +138,11 @@ If a local name hides `pi`, a replacement that requires the built-in `pi` spelli
 The writer then keeps the original region.
 
 The parser follows the [3.1 grammar](https://openqasm.com/versions/3.1/grammar/index.html).
-It also accepts array concatenation in array initializers and assignments, as specified in
-[Types and Casting](https://openqasm.com/versions/3.1/language/types.html).
-The reference grammar only lists `++` in alias expressions.
+Two features follow [Types and Casting](https://openqasm.com/versions/3.1/language/types.html)
+where the reference grammar omits an expression form.
+The parser accepts `++` in array initializers and assignments as well as aliases.
+It also distinguishes the math function `pow(base, exponent)` from the gate modifier `pow(n) @`.
+It leaves the math function for the target compiler to evaluate.
 
 ## Parameters and register widths
 
@@ -243,15 +245,32 @@ PBC conversion and visualization require OpenQASM 2 input.
 | [src/qasm3/lower.rs](../src/qasm3/lower.rs) | Form circuits and apply the rules for native gates. |
 | [src/qasm3.rs](../src/qasm3.rs) | Run the existing optimizer, write changes, and sum the metrics. |
 
-The [Rust tests](../src/qasm3/tests.rs) compare the operators in each branch across the pass set.
-The [Python tests](../tests/python/test_qasm3_semantics.py) use an independent parser and Qiskit.
-They compare the classical statements and the full quantum operator between successive statements.
-This checks both paths of a measurement decision without relying on a sample of measurement results.
+## How to check O3
+
+The [CLI tests](../tests/qasm3_o3.rs) run the `tzap -O3` binary.
+Each valid case requires a change. For example, the test for a barrier puts two Z gates
+and one X gate on each side. O3 must remove both pairs of Z gates and leave one X gate
+on each side, even when the barrier names a different qubit.
+
+| Feature | What the integration tests check |
+| --- | --- |
+| Version, includes, declarations, scopes, names and comments | The [grammar tests](../tests/qasm3_grammar.rs) reparse the output. The [version tests](../tests/qasm_versions.rs) check dispatch and OpenQASM 2 compatibility. The CLI must reject an unresolved include before writing output. |
+| Types, literals, casts, operators, math functions, arrays, bit slices, inputs and outputs | The grammar and CLI tests check source order and spelling. The [operator tests](../tests/python/test_qasm3_semantics.py) also check signed division, remainders, angle constants and run-time parameters against independent calculations. |
+| Registers, aliases, sets, ranges, broadcasts and physical qubits | The operator tests compare register operations with explicit single-wire operands. The CLI tests check changing indices, unknown widths and hardware labels. |
+| Gates, modifiers and subroutines | The operator tests cover all 32 [standard gate names](https://openqasm.com/versions/3.1/language/standard_library.html), `U`, `gphase`, controls and custom gates. The CLI tests check calls, external functions, subroutine bodies and early returns. |
+| Decisions, loops, measurements, reset and exits | The [feedback tests](../tests/python/test_qasm3_feedback.py) follow both measurement results through `if`, `switch`, `for`, `while`, `break`, `continue` and `end`. The CLI tests also check single-statement bodies that expand or disappear. |
+| Barriers, delays, boxes, durations, stretch, calibration, pragmas and annotations | The CLI tests check exact boundaries and preservation of protected source. They do not simulate controller code or hardware timing. |
+
+The feedback tests use the OpenQASM reference parser and Qiskit.
+For each recorded outcome history, they compare the probability and final quantum state
+for every input state of the two-qubit examples. They sum over unobserved reset and
+discarded measurement results. They also check the final classical values and how the program exits.
+These checks cover bounded examples. They do not prove equivalence for arbitrary programs.
 
 To run the focused checks, use these commands from the repository root.
 
 ```sh
 cargo test --lib qasm3::
-cargo test --test openqasm3 --test qasm3_grammar --test qasm3_blocks --test qasm_versions
-uv run --extra test python -m pytest tests/python/test_openqasm3.py tests/python/test_qasm3_semantics.py
+cargo test --test openqasm3 --test qasm3_grammar --test qasm3_blocks --test qasm_versions --test qasm3_o3
+uv run --extra test python -m pytest tests/python/test_python_cli.py tests/python/test_openqasm3.py tests/python/test_qasm3_*.py
 ```

@@ -220,6 +220,9 @@ peg::parser! {
             ) {? result.map(|_|()).ok_or("durationof scope") }
         rule atom(d: usize) = "(" _ expr(d+1) _ ")"
             / durationof(d)
+            // The 3.1 math table defines pow(base, exponent), but the
+            // lexer reserves pow for the one-argument gate modifier.
+            / kw("pow") "(" _ expr(d+1) _ "," _ expr(d+1) _ ","? _ ")"
             / (scalar(d) / array(d)) _ "(" _ expr(d+1) _ ")"
             / id() (_ params(d))? / literal()
         rule params(d: usize) -> Vec<&'input str> = "(" _ xs:list(<expr(d+1)>)? _ ")" {xs.unwrap_or_default()}
