@@ -34,7 +34,6 @@ pub struct Program<'a> {
     regions: Vec<Region>,
     num_qubits: usize,
     unresolved_widths: bool,
-    hardware: std::collections::HashSet<usize>,
     fixed: Metrics,
     fixed_set: GateSet,
     v31: bool,
@@ -78,13 +77,16 @@ pub fn parse(source: &str) -> Result<Program<'_>, String> {
     let mut p = Program {
         source,
         regions: vec![],
-        num_qubits: 0,
+        num_qubits: if source.contains('$') {
+            qasm::hardware_count(source, v31).map_err(|e| e.to_string())?
+        } else {
+            0
+        },
         unresolved_widths: false,
-        hardware: Default::default(),
         fixed: Metrics::default(),
         fixed_set: GateSet::EMPTY,
         v31,
-        observes_duration: source.contains("durationof")
+        observes_duration: (source.contains("durationof") || source.contains("box"))
             && qasm::observes_duration(source, v31).is_ok(),
         budget: crate::qasm::ParseLimits::default().expanded_gates,
     };
@@ -103,23 +105,16 @@ impl Program<'_> {
     pub fn source(&self) -> &str {
         self.source
     }
-    fn record_hardware<'a, 'b: 'a>(&mut self, wires: impl Iterator<Item = &'a wires::Wire<'b>>) {
-        for &wire in wires {
-            if let wires::Wire(0, wires::Index::Fixed(id)) = wire {
-                self.hardware.insert(id);
-            }
-        }
-    }
 
     /// True when a global quantum register has a width we cannot evaluate.
     pub fn has_unresolved_widths(&self) -> bool {
         self.unresolved_widths
     }
 
-    /// Sum of resolved global register widths and distinct resolved hardware
+    /// Sum of resolved global register widths and distinct referenced hardware
     /// operands. This is a lower bound when [Self::has_unresolved_widths] is true.
     pub fn num_qubits(&self) -> usize {
-        self.num_qubits.saturating_add(self.hardware.len())
+        self.num_qubits
     }
     pub fn regions(&self) -> impl ExactSizeIterator<Item = &Circuit> {
         self.regions.iter().map(|r| &r.circuit)
@@ -168,6 +163,16 @@ impl Program<'_> {
             gate_set = gate_set.union(result.gate_set());
         }
         text.push_str(&self.source[cursor..]);
+        // A rewrite can remove the last 3.x marker from a headerless
+        // program. Preserve the dialect on re-entry (notably 1/2 and ^).
+        if cursor != 0
+            && qasm::version(self.source, self.v31).is_err()
+            && !is_qasm3(&text)
+            && is_qasm3(self.source)
+        {
+            let bom = text.len() - text.trim_start_matches('\u{feff}').len();
+            text.insert_str(bom, "OPENQASM 3.1;\n");
+        }
         Ok(Output {
             qasm: text,
             report: Report {
@@ -324,16 +329,19 @@ fn parameter(angle: &crate::angle::Angle) -> Option<String> {
         Some(format!("({}.0/{}.0)", r.numer(), r.denom()))
     }
     let (p, q) = angle.affine_coefficients()?;
-    if p.is_zero() {
-        return coefficient(q);
-    }
-    let pi = format!("({}*pi)", coefficient(p)?);
-    if q.is_zero() {
-        return Some(pi);
-    }
-    let expr = format!("({pi}+{})", coefficient(q)?);
-    // Apply the same optional evaluation budget on the next read.
-    (value::eval(&expr, &Default::default())?.angle()?.eq(angle)).then_some(expr)
+    let expr = if p.is_zero() {
+        coefficient(q)?
+    } else if q.is_zero() {
+        format!("({}*pi)", coefficient(p)?)
+    } else {
+        format!("({}*pi+{})", coefficient(p)?, coefficient(q)?)
+    };
+    // Even an exact sum of two representable angles can need rounding.
+    // Recheck the emitted literals and operations before committing it.
+    (value::eval(&expr, &Default::default())?
+        .gate_angle()?
+        .eq(angle))
+    .then_some(expr)
 }
 
 // A valid program using only U and gphase need not import stdgates.inc.

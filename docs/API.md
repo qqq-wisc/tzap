@@ -175,7 +175,9 @@ The frontend follows the [3.1 grammar](https://openqasm.com/versions/3.1/grammar
 `OPENQASM 3;` and `OPENQASM 3.0;` select 3.0. Switch statements and standalone
 scopes require 3.1. Without a header, `qasm3::parse` defaults to 3.1. The CLI
 and Python detect distinctive 3.x syntax and default to 2.0 for ambiguous
-legacy inputs. Include the version for reliable dispatch.
+legacy inputs. If a rewrite removes the last distinctive 3.x syntax,
+tzap adds a 3.1 header to prevent a second run from selecting 2.0.
+Include the version for reliable dispatch.
 
 ### What gets optimized
 
@@ -199,7 +201,8 @@ that body even if the replacement contains zero or several gates.
   The exception is a call to a verified native CCZ definition, such as
   `gate ccz a,b,c { h c; ccx a,b,c; h c; }`. Its definition is preserved.
   Timed statements, boxes, calibration bodies, and calibrated gate names
-  are preserved. Subroutines stay intact when the source uses `durationof`.
+  are preserved. Subroutines stay intact when the source uses `durationof`
+  or a box with a specified duration.
 - The frontend provides `stdgates.inc`. Other includes cause a parse error
   with the file name and line number. Inline the definitions before running
   tzap. The frontend does not read external files.
@@ -220,6 +223,14 @@ Explicit `angle[n]` constants can enter a pass when representable exactly
 as ticks, with modular addition and truncating division. Runtime parameters,
 casts, calls, and unsupported arithmetic stay in source. This model does
 not simulate target-specific floating-point or gate-binding rounding.
+
+Before using a floating-point gate argument, tzap compares its exact value
+with binary64 evaluation in source order. The allowed difference is one
+binary64 spacing at a full turn (2⁻⁵⁰ radians). If the bound exceeds that
+limit, the gate stays in the source. The writer applies the same check to
+emitted parameters and keeps the input region on failure. This check is
+per parameter and provides no bound on accumulated program error.
+
 Rotation synthesis bounds apply per gate execution. A loop can repeat a
 synthesized gate arbitrarily often, so no program-wide bound is reported.
 

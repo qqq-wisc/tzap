@@ -227,3 +227,69 @@ fn projective_decompositions_do_not_leak_under_control() {
         assert_eq!(rewrite(&s, PassName::CancelGates), s);
     }
 }
+
+#[test]
+fn hard_duration_constraints_cover_indirect_subroutine_calls() {
+    let body = "def f(qubit q, qubit r) { cz q,r; }
+                def g(qubit a, qubit b) { f(a,b); }";
+    let timed = format!("{body} box /* timing */ [1dt] {{ g($0,$1); }}");
+    assert_eq!(rewrite(&timed, PassName::DecomposeCz), timed);
+    let untimed = format!("{body} /* box[1dt] */ g($0,$1);");
+    assert!(!rewrite(&untimed, PassName::DecomposeCz).contains("cz q,r;"));
+}
+
+#[test]
+fn physical_labels_in_opaque_operations_are_counted_once() {
+    let s = "defcal x $4 { pulse($5); }
+             def f(qubit q) { x q; x q; }
+             pragma vendor $8
+             input float[64] theta;
+             f($7); rz(theta) $07; // $9
+             box { delay[5ns] $3; }";
+    assert_eq!(parse(s).unwrap().num_qubits(), 2);
+}
+
+#[test]
+fn unsafe_source_rounding_ends_the_region_before_passes_run() {
+    for expr in [
+        "(1e20 + 1.0) - 1e20",
+        "(pi * 1e20 + pi) - pi * 1e20",
+        "(pi + pi/18014398509481984 - pi)*18014398509481984",
+        "(0.1 + 0.2 - 0.3) * 1e18",
+        "1000000000000000.1",
+        "1e25",
+        "pi * 4503599627370496",
+        "1.0 / 1e-400",
+    ] {
+        let body = format!("qubit q; h q; h q; x q; rz({expr}) q; x q;");
+        let program = parse(&body).unwrap();
+        assert_eq!(program.regions().len(), 2, "{body}");
+        let out = rewrite(&body, PassName::CancelGates);
+        assert!(
+            !out.contains("h q;") && out.contains(&format!("rz({expr}) q;")),
+            "{out}"
+        );
+        assert_eq!(out.matches("x q;").count(), 2, "{out}");
+    }
+    // The product is exactly representable for binary64 pi, but symbolic
+    // reduction of the same coefficient would lose its phase.
+    let s = "const float[64] a=pi*4503599627370496; const float[64] b=14148475504056880;
+             qubit q; rz(a) q; rz(-b) q;";
+    assert_eq!(rewrite(s, PassName::PhaseFoldPauli), s);
+}
+
+#[test]
+fn unrepresentable_folded_sum_restores_source_and_metrics() {
+    let s =
+        "OPENQASM 3.1; include \"stdgates.inc\"; qubit q; rz(18014398509481984.0) q; rz(1.0) q;";
+    let p = parse(s).unwrap();
+    assert_eq!(p.gate_count(), 2);
+    let out = p
+        .optimize(&Options {
+            level: tzap::optimize::Level::O1,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(out.qasm, s);
+    assert_eq!(out.report.output.gates, 2);
+}

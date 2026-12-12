@@ -343,11 +343,17 @@ peg::parser! {
         rule token() = (word() / string() / [_]) _
         // A directive's line or a calibration payload can contain arbitrary
         // text, including an apparent comment opener with no closing token.
-        rule duration_token() =
+        rule source_token() =
             ("#"? "pragma" !cont() line() / "@" word() line() / kw("cal") cal_body(0) / calibration(0)) _
             / token()
-        pub rule observes_duration() = prefix() (!kw("durationof") duration_token())* &kw("durationof")
+        rule timing_constraint() = kw("durationof") / kw("box") "["
+        pub rule observes_duration() = prefix() (!timing_constraint() source_token())* &timing_constraint()
             #{|input, _| peg::RuleResult::Matched(input.len(), ())}
+        // Count labels even in calls that are left opaque, but ignore
+        // calibration declarations, directive payloads and comments.
+        pub rule hardware_count() -> usize = prefix()
+            labels:((!hardware() source_token())* h:hardware() _ {h[1..].trim_start_matches('0')})*
+            source_token()* {labels.into_iter().collect::<std::collections::HashSet<_>>().len()}
         pub rule hardware_operand() = prefix() (!hardware() token())* &hardware()
             #{|input, _| peg::RuleResult::Matched(input.len(), ())}
         rule expression_statement() = expr(0) _ ";"

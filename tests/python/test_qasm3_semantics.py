@@ -189,3 +189,31 @@ def test_modifiers_and_relative_phase():
         assert Operator(loads(source)).equiv(
             Operator(loads(output)), atol=1e-11, rtol=1e-11
         ), (source, output)
+
+
+def test_large_intermediates_and_emitted_fractions_preserve_control_phase():
+    for expression in [
+        "9007199254740992.0 + 1.0 - 9007199254740992.0",
+        "(pi + pi/18014398509481984 - pi)*18014398509481984",
+        "1000000000000000.1",
+    ]:
+        src = HEADER + f"h q[0]; h q[0]; crz({expression}) q[0], q[1];"
+        out = tzap.optimize_qasm(src, level="O1").qasm
+        assert "h q[0]" not in out
+        assert Operator(loads(src)).equiv(Operator(loads(out)), atol=1e-11, rtol=1e-11)
+
+
+def test_negative_control_power_uses_the_zero_control_subspace():
+    import numpy as np
+
+    header = 'OPENQASM 3.1; include "stdgates.inc"; qubit a; qubit b; '
+    # Construct the matrix directly. With a as the low bit, only |b=1,a=0>
+    # receives the phase. Importing a powered negative control can lose its
+    # polarity in some versions of the reference importer.
+    for gate, ticks in [("s", 2), ("sdg", -2), ("t", 1), ("tdg", -1), ("p(pi/4)", 1)]:
+        for n in [-3, -2, -1, 1, 2, 3]:
+            src = header + f"h b; h b; pow({n}) @ negctrl @ {gate} a,b;"
+            out = tzap.optimize_qasm(src, level="O1").qasm
+            phase = np.exp(1j * ticks * n * np.pi / 4)
+            expected = Operator(np.diag([1, 1, phase, 1]))
+            assert expected.equiv(Operator(loads(out)), atol=1e-11, rtol=1e-11), out

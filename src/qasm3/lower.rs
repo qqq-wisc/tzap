@@ -88,7 +88,7 @@ impl Operation {
         let Some(mut params) = call
             .params
             .iter()
-            .map(|s| eval(s, &scope.constants)?.angle())
+            .map(|s| eval(s, &scope.constants)?.gate_angle())
             .collect::<Option<Vec<_>>>()
         else {
             return Ok(None);
@@ -199,7 +199,6 @@ impl<'a> Builder<'a> {
             return;
         }
         let b = std::mem::take(self);
-        p.record_hardware(b.ids.keys());
         let mut circuit = Circuit::new(b.names.len());
         circuit.gates = b.gates;
         let mut shadowed = GateSet::EMPTY;
@@ -383,7 +382,6 @@ impl Program<'_> {
                         {
                             return Err(line_error("measurement size mismatch".into()));
                         }
-                        self.record_hardware(qs.iter().map(|(wire, _)| wire));
                         self.fixed.gates += qs.len();
                         self.fixed.depth += 1;
                         self.fixed_set.insert(crate::circuit::GateKind::Measure);
@@ -430,7 +428,6 @@ impl Program<'_> {
                             return Err(line_error("measurement size mismatch".into()));
                         }
                         let measure = matches!(stmt.kind, Kind::Measure(..));
-                        self.record_hardware(qs.iter().map(|(wire, _)| wire));
                         self.fixed.gates += qs.len();
                         self.fixed.depth += 1;
                         self.fixed_set.insert(if measure {

@@ -78,6 +78,8 @@ For example, a 2.0 circuit can use `bit` as a register name.
 The word alone cannot identify the version.
 The version also affects arithmetic. In a 2.0 gate parameter, `1/2` represents one half.
 In 3.1, division of these two integer literals gives zero. Use `1.0/2` for one half.
+A rewrite can remove the last statement that identifies a headerless 3.x program.
+If the next run would select 2.0, the writer adds an `OPENQASM 3.1;` header.
 
 In Rust, use `tzap::qasm3::parse` for a program. This entry point assumes 3.1 if the header is absent.
 Use `Circuit::from_qasm` for a 2.0 circuit.
@@ -125,6 +127,12 @@ The expression `a/2` gives three ticks, or `3*pi/8`.
 Ordinary division of the real number `7*pi/8` would give `7*pi/16`.
 The declared type changes the result.
 
+Floating-point evaluation can change the angle before a gate runs.
+For example, `(1e20 + 1.0) - 1e20` gives one in exact arithmetic and zero in binary64.
+The frontend checks both results. It keeps the original gate if the difference can exceed 2⁻⁵⁰ radians.
+This limit is the spacing between adjacent binary64 values near one full turn.
+The writer checks each new parameter again. The limit applies separately to each parameter.
+
 Each nested scope has its own bindings.
 If a local name hides `pi`, a replacement that requires the built-in `pi` spelling is unsafe.
 The writer then keeps the original region.
@@ -170,6 +178,7 @@ If the next gate uses `data[0]`, the two wires might coincide.
 The frontend ends the region unless it can establish the required identity or separation.
 
 A hardware label such as `$900000` uses one local wire.
+The qubit count includes each distinct hardware label, even in a call that stays in the source.
 Inside a subroutine, a qubit parameter can refer to a hardware qubit that the body also names directly.
 For example, `f($0)` makes `q` and `$0` identical in `def f(qubit q) { h q; z $0; h q; }`.
 The frontend separates the operations so the two H gates cannot cancel across the Z gate.
@@ -207,8 +216,9 @@ The frontend keeps the controlled rotation distinct and avoids phase-losing expa
 
 The frontend preserves delays, timed calls, boxes, annotations, pragmas, and calibration bodies.
 It excludes calibrated gate names from rewrites.
-If the program uses `durationof`, the optimizer also preserves subroutine bodies.
+If the program uses `durationof` or a timed box, the optimizer also preserves subroutine bodies.
 A caller can observe the duration of another routine through a nested call.
+For example, a decomposition in a subroutine could make a call exceed the duration of `box[1dt]`.
 
 The writer checks new gate names against local declarations and calibrations.
 It also checks that it can express new parameters safely.

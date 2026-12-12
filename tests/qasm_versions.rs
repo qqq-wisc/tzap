@@ -122,7 +122,7 @@ fn source_context_controls_whether_gates_can_be_reemitted() {
 fn serialized_coefficients_remain_native_and_exact_after_reparsing() {
     for expr in [
         "1e-30",
-        "1e25",
+        "1e20",
         "pi/7+0.1",
         "-2.0/9",
         "1e-21*pi",
@@ -213,5 +213,20 @@ h anc; h anc; x data; x data; h data[0]; h data[0]; z anc; z anc;";
             }
             Some(n) => assert_eq!(count.as_usize(), n),
         }
+    }
+}
+
+#[test]
+fn removing_the_last_version_marker_keeps_integer_division_on_reentry() {
+    for bom in ["", "\u{feff}"] {
+        let s = format!("{bom}qreg q[1]; pow(2) @ U(0,0,pi) q[0]; barrier q; U(1/2,0,0.25) q[0];");
+        let out = Tzap::new(&["-", "-q", "-O1", "-o", "-"])
+            .stdin(&s)
+            .run()
+            .ok(&s)
+            .stdout;
+        assert!(out.starts_with(&format!("{bom}OPENQASM 3.1;")), "{out}");
+        assert!(out.contains("U(1/2,0,0.25)"));
+        assert_eq!(cli(&out).ok(&out).stdout, out);
     }
 }

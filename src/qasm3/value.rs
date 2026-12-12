@@ -1,12 +1,19 @@
 //! Only closed, side-effect-free expressions enter a pass. In particular,
 //! never evaluate a cast, mutable variable or function call speculatively.
 use crate::angle::{Angle, AngleContext};
-use std::collections::HashMap;
+use num_rational::BigRational;
+use num_traits::Signed;
+use std::{
+    collections::HashMap,
+    f64::consts::{PI, TAU},
+};
 
 #[derive(Clone)]
 pub(super) enum Value {
     Int(i64, Option<IntType>),
-    Real(Angle, Precision),
+    // Retain the source-order binary64 value separately from the exact
+    // expression. Reconstructing it after simplification loses cancellation.
+    Real(Angle, Precision, f64),
     // The bit width is significant even for mathematically equal angles.
     Fixed { bits: u32, ticks: u64 },
 }
@@ -73,7 +80,7 @@ impl Value {
         }
         if s.contains(['.', 'e', 'E']) {
             let a = AngleContext::default().parse(&s).ok()?;
-            Self::real(a, Precision::Exact)
+            Self::real(a, Precision::Exact, s.parse().ok()?)
         } else {
             Some(Self::Int(s.parse().ok()?, None))
         }
@@ -83,7 +90,10 @@ impl Value {
         a.to_f64_exact().is_some_and(|x| f64::from(x as f32) == x)
     }
 
-    fn real(a: Angle, precision: Precision) -> Option<Self> {
+    fn real(a: Angle, precision: Precision, rounded: f64) -> Option<Self> {
+        if !rounded.is_finite() {
+            return None;
+        }
         // For pi multiples check the operation on the standard float[64]
         // value of pi, while keeping the mathematical coefficient for gates.
         let exact = || {
@@ -104,22 +114,51 @@ impl Value {
             Precision::Bound64 if exact().is_none() => return None,
             p => p,
         };
-        Some(Self::Real(a, precision))
+        Some(Self::Real(a, precision, rounded))
     }
 
     pub fn angle(&self) -> Option<Angle> {
         match self {
             Self::Int(i, _) => Angle::rational(*i, 1).ok(),
-            Self::Real(a, _) => Some(a.clone()),
+            Self::Real(a, ..) => Some(a.clone()),
             Self::Fixed { bits, ticks } => AngleContext::default()
                 .big_pi_fraction((*ticks).into(), (1u64 << (bits - 1)).into())
                 .ok(),
         }
     }
 
+    fn binary64(&self) -> Option<f64> {
+        match self {
+            Self::Real(_, _, x) => Some(*x),
+            Self::Int(i, _) => Some(*i as f64),
+            Self::Fixed { .. } => None,
+        }
+    }
+
+    // Keep symbolic gates only when source-order binary64 evaluation agrees
+    // to within one binary64 spacing at a full turn. A relative tolerance
+    // would permit arbitrarily large phase changes for large arguments.
+    pub fn gate_angle(&self) -> Option<Angle> {
+        let a = self.angle()?;
+        if matches!(self, Self::Fixed { .. }) {
+            return Some(a);
+        }
+        let (p, q) = a.affine_coefficients()?;
+        if p.is_zero() && self.precision() != Precision::NeedsRounding {
+            return Some(a);
+        }
+        // The nearest f64 to pi is within 2^-52 of pi. Bound the
+        // discrepancy in exact rationals, even for large cancelling terms.
+        let p = p.to_big_rational();
+        let projected = &p * BigRational::from_float(PI)? + q.to_big_rational();
+        let delta = (projected - BigRational::from_float(self.binary64()?)?).abs();
+        let unit = BigRational::from_float(f64::EPSILON)?;
+        (delta + p.abs() * &unit <= unit * num_bigint::BigInt::from(4)).then_some(a)
+    }
+
     fn precision(&self) -> Precision {
         match self {
-            Self::Real(_, p) => *p,
+            Self::Real(_, p, _) => *p,
             Self::Int(n, _) if (*n as f64) as i128 != i128::from(*n) => Precision::NeedsRounding,
             _ => Precision::Exact,
         }
@@ -129,7 +168,7 @@ impl Value {
         match self {
             Self::Fixed { bits, ticks } => Some(Self::fixed(bits, ticks.wrapping_neg())),
             Self::Int(n, ty) => Self::checked(n.checked_neg()?, ty),
-            Self::Real(a, p) => Some(Self::Real(AngleContext::default().neg(&a).ok()?, p)),
+            Self::Real(a, p, x) => Some(Self::Real(AngleContext::default().neg(&a).ok()?, p, -x)),
         }
     }
 
@@ -220,15 +259,17 @@ impl Value {
             return None;
         }
         let mut ctx = AngleContext::default();
-        let a = match op {
-            "+" => ctx.add(&x, &y),
-            "-" => ctx.sub(&x, &y),
-            "*" if x.as_rational().is_some() || y.as_rational().is_some() => ctx.mul(&x, &y),
-            "/" if y.as_rational().is_some() => ctx.div(&x, &y),
+        let (u, v) = (self.binary64()?, b.binary64()?);
+        let (a, rounded) = match op {
+            "+" => (ctx.add(&x, &y), u + v),
+            "-" => (ctx.sub(&x, &y), u - v),
+            "*" if x.as_rational().is_some() || y.as_rational().is_some() => {
+                (ctx.mul(&x, &y), u * v)
+            }
+            "/" if y.as_rational().is_some() => (ctx.div(&x, &y), u / v),
             _ => return None,
-        }
-        .ok()?;
-        Self::real(a, precision)
+        };
+        Self::real(a.ok()?, precision, rounded)
     }
 }
 
@@ -239,8 +280,8 @@ pub(super) struct Constants<'a>(HashMap<&'a str, Value>);
 
 impl Default for Constants<'_> {
     fn default() -> Self {
-        let pi = Value::Real(Angle::PI, Precision::Exact);
-        let tau = Value::Real(Angle::pi_fraction(2, 1).unwrap(), Precision::Exact);
+        let pi = Value::Real(Angle::PI, Precision::Exact, PI);
+        let tau = Value::Real(Angle::pi_fraction(2, 1).unwrap(), Precision::Exact, TAU);
         Self(HashMap::from([
             ("pi", pi.clone()),
             ("π", pi),
@@ -260,7 +301,7 @@ impl<'a> Constants<'a> {
     }
 
     pub fn has_builtin_pi(&self) -> bool {
-        matches!(self.0.get("pi"), Some(Value::Real(_, Precision::Exact)))
+        matches!(self.0.get("pi"), Some(Value::Real(_, Precision::Exact, _)))
     }
 }
 
@@ -327,7 +368,7 @@ pub(super) fn bind(ty: &str, s: &str, env: &Constants<'_>) -> Option<Value> {
         if matches!(value, Value::Fixed { .. }) || value.precision() == Precision::NeedsRounding {
             return None;
         }
-        return Value::real(value.angle()?, precision);
+        return Value::real(value.angle()?, precision, value.binary64()?);
     }
     if let Some(suffix) = ty.strip_prefix("angle") {
         let bits = width(suffix)?;
@@ -348,7 +389,7 @@ pub(super) fn bind(ty: &str, s: &str, env: &Constants<'_>) -> Option<Value> {
             return None;
         }
         // Bind only exact ticks, leaving non-dyadic conversions in source.
-        let a = value.angle()?;
+        let a = value.gate_angle()?;
         if a.is_zero() {
             return Some(Value::Fixed { bits, ticks: 0 });
         }
