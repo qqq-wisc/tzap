@@ -69,7 +69,7 @@ Use a version header when you can. The CLI and Python use the same selection rul
 
 | Input | Frontend |
 | --- | --- |
-| `OPENQASM 2.0;` | The existing flat circuit parser and writer |
+| `OPENQASM 2.0;` | The [2.0 frontend](openqasm2.md), with a fast path for flat circuits |
 | `OPENQASM 3;` or `OPENQASM 3.0;` | The program parser with the 3.0 syntax rules |
 | `OPENQASM 3.1;` | The program parser with 3.1 features, including `switch` and standalone scopes |
 | No header | Detect 3.x syntax. Keep the 2.0 interpretation for ambiguous legacy circuits. |
@@ -82,7 +82,7 @@ A rewrite can remove the last statement that identifies a headerless 3.x program
 If the next run would select 2.0, the writer adds an `OPENQASM 3.1;` header.
 
 In Rust, use `tzap::qasm3::parse` for a program. This entry point assumes 3.1 if the header is absent.
-Use `Circuit::from_qasm` for a 2.0 circuit.
+Use `tzap::qasm::parse_program` for a 2.0 program or `Circuit::from_qasm` for a flat 2.0 circuit.
 In Python, use `tzap.optimize_qasm` for either version.
 
 ## How a basic block becomes one or more circuits
@@ -386,7 +386,7 @@ Depth is the sum of local depths. It does not predict elapsed time.
 A synthesis error bound applies to one execution of a gate. A loop may execute that gate many times.
 
 The target compiler remains responsible for general type checks and scheduling.
-PBC conversion and visualization require OpenQASM 2 input.
+PBC conversion and visualization require an eligible flat OpenQASM 2 circuit.
 
 ## Where to inspect the implementation
 

@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 
 pub(super) struct Statement<'a> {
+    pub span: std::ops::Range<usize>,
     pub text: Cow<'a, str>,
     pub line: usize,
     pub end: u8,
@@ -17,7 +18,7 @@ impl<'a> Scanner<'a> {
     pub fn new(source: &'a str) -> Self {
         Self {
             source,
-            pos: 0,
+            pos: if source.starts_with('\u{feff}') { 3 } else { 0 },
             line: 1,
         }
     }
@@ -25,7 +26,7 @@ impl<'a> Scanner<'a> {
     fn comment(&mut self) -> Result<bool, String> {
         let rest = &self.source[self.pos..];
         let length = if rest.starts_with("//") {
-            rest.find('\n').unwrap_or(rest.len())
+            rest.find(['\n', '\r']).unwrap_or(rest.len())
         } else if let Some(rest) = rest.strip_prefix("/*") {
             rest.find("*/")
                 .map(|n| n + 4)
@@ -71,6 +72,7 @@ impl<'a> Scanner<'a> {
                     return Err(format!("line {line}: missing ';' before '}}'"));
                 }
                 return Ok(Some(Statement {
+                    span: start..self.pos,
                     text: Cow::Borrowed(text),
                     line,
                     end: c,
@@ -116,7 +118,12 @@ impl<'a> Scanner<'a> {
                 if c == b'}' && !text.trim().is_empty() {
                     return Err(format!("line {line}: missing ';' before '}}'"));
                 }
-                return Ok(Some(Statement { text, line, end: c }));
+                return Ok(Some(Statement {
+                    span: start..self.pos,
+                    text,
+                    line,
+                    end: c,
+                }));
             }
             self.line += usize::from(bytes[self.pos] == b'\n');
             self.pos += 1;
@@ -134,7 +141,12 @@ impl<'a> Scanner<'a> {
         if !text.trim().is_empty() {
             return Err(format!("line {line}: missing ';' or closing '}}'"));
         }
-        Ok(Some(Statement { text, line, end: 0 }))
+        Ok(Some(Statement {
+            span: start..self.pos,
+            text,
+            line,
+            end: 0,
+        }))
     }
 }
 

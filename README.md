@@ -170,16 +170,17 @@ and the internal definition takes precedence. The
 [program API](docs/API.md#openqasm-3-programs) describes the optimization
 boundaries, numerical assumptions, and static metrics. The
 [OpenQASM 3.1 guide](docs/openqasm3.md) traces a measurement and its branches
-through the optimizer. PBC requires OpenQASM 2.
+through the optimizer. PBC requires an eligible flat OpenQASM 2 circuit.
 
 ### OpenQASM 2.0
 
-tzap supports a subset of OpenQASM 2.0:
+tzap accepts classical equality guards, measurements, resets, barriers,
+`opaque` declarations, custom gates, nested includes and the original
+`qelib1.inc` library. O3 can combine adjacent unitary operations that
+read the same guard. Each output operation keeps that guard.
 
-- **Gates:** `h`, `x`, `z`, `s`, `sdg`, `t`, `tdg`, `p` (`u1`), `y`, `sx`, `rx`, `ry`, `rz`, `swap`, `cx`, `cy`, `ch`, `cp` (`cu1`), `crx`, `cry`, `crz`, `cswap`, `ccx`, `ccz`, `cz`, `U`, `CX`, `u2`, `u3`, `id`, `measure`, `reset`
-- **Declarations:** `qreg`, `creg`
-- **Custom gates:** custom gate definitions are supported and inlined before optimization
-- **Not supported:** classical conditionals (`if`), `opaque`, barriers inside definitions, and includes besides `qelib1.inc`. Top-level barriers are ignored.
+See the [OpenQASM 2.0 guide](docs/openqasm2.md) for an example with
+measurement feedback, gate handling, include paths and integration tests.
 
 ## Correctness
 

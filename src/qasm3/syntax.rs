@@ -393,6 +393,16 @@ peg::parser! {
             / kw("measure") operand(0) _ ";"
             / "@" / "#" / "$" / "++" / "=" / "**" / ":" / [c if !c.is_ascii() && super::letter(c)]
             / (";" / "}" / "{") _ ("{" / expression_statement())
+        // An unresolved gate in a headerless import can prevent a full
+        // 2.0 parse. Skip only compatible imports and equality prefixes,
+        // then look for independent 3.x markers (also inside the guard).
+        rule compatible() = kw("include") !"\"stdgates.inc\"" "\"" [^'"']+ "\"" _
+            / kw("if") "(" _ word() _ "==" _ ['0'..='9']+ _ ")" _
+            / !marker() token()
+        pub rule legacy_register() = prefix() (!("qreg"/"creg"/"opaque") token())*
+            &("qreg"/"creg"/"opaque") #{|input, _| peg::RuleResult::Matched(input.len(), ())}
+        pub rule legacy_imports() = prefix() (!("qreg"/"creg"/"opaque") compatible())*
+            &("qreg"/"creg"/"opaque") compatible()* ![_]
         pub rule distinctive() = prefix() (
             "{" / expression_statement() / (!marker() token())* &marker()
         ) #{|input, _| peg::RuleResult::Matched(input.len(), ())}

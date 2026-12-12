@@ -698,7 +698,7 @@ fn print_help(ui: &Ui) {
         "    {bold}-o{reset} <file>        Write output to <file> (- for stdout)\n"
     ));
     out.push_str(&format!(
-        "    {bold}--inline-custom-gates{reset}   Expand supported OpenQASM 3 gate calls before optimization\n    {bold}-I, --include-path{reset} <dir>  Search an additional OpenQASM 3 include directory (repeatable)\n"
+        "    {bold}--inline-custom-gates{reset}   Expand supported OpenQASM 3 gate calls before optimization\n    {bold}-I, --include-path{reset} <dir>  Search an additional OpenQASM include directory (repeatable)\n"
     ));
     out.push_str(&format!(
         "    {bold}--decompose-ccx{reset}  Decompose CCX, CCZ and CSWAP gates into Clifford+T\n"

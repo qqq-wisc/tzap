@@ -184,21 +184,24 @@ fn _optimize_qasm(
         superopt_gates: SuperOptGates::parse(superopt_gates).map_err(PyValueError::new_err)?,
     };
 
-    if crate::qasm3::is_qasm3(qasm) {
-        let resolved =
-            crate::qasm3::resolve_includes(qasm, include_paths.as_deref().unwrap_or_default())
+    let circuit = match crate::program::Input::classify(qasm) {
+        crate::program::Input::Flat(c) => c,
+        crate::program::Input::Program(version) => {
+            let resolved = version
+                .resolve_includes(qasm, include_paths.as_deref().unwrap_or_default())
                 .map_err(QasmError::new_err)?;
-        let program = crate::qasm3::parse_with_options(&resolved, inline_custom_gates)
-            .map_err(QasmError::new_err)?;
-        for warning in program.warnings() {
-            py.import("warnings")?.call_method1("warn", (warning,))?;
+            let program = version
+                .parse(&resolved, inline_custom_gates)
+                .map_err(QasmError::new_err)?;
+            for warning in program.warnings() {
+                py.import("warnings")?.call_method1("warn", (warning,))?;
+            }
+            let result = py
+                .detach(|| program.optimize(&options))
+                .map_err(|error| OptimizationError::new_err(error.to_string()))?;
+            return Ok((result.qasm, raw_report(result.report, true)));
         }
-        let result = py
-            .detach(|| program.optimize(&options))
-            .map_err(|error| OptimizationError::new_err(error.to_string()))?;
-        return Ok((result.qasm, raw_report(result.report, true)));
-    }
-    let circuit = Circuit::from_qasm(qasm).map_err(QasmError::new_err)?;
+    };
     let (optimized, report) = py
         .detach(|| optimize(&circuit, &options))
         .map_err(|error| OptimizationError::new_err(error.to_string()))?;

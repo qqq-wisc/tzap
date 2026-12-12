@@ -162,7 +162,7 @@ impl Recording {
 /// What the CLI knows about a run that the optimizer doesn't: where the
 /// circuit came from and where it went.
 pub(crate) struct RunInfo<'a> {
-    pub(crate) program_regions: Option<usize>,
+    pub(crate) program_regions: Option<(u8, usize)>,
     /// The input as named on the command line, or `None` for stdin.
     pub(crate) input_path: Option<&'a str>,
     pub(crate) input_bytes: Option<u64>,
@@ -560,9 +560,9 @@ pub(crate) fn render(
         // conversion.
         ("pbc", Value::some(run.pbc, pbc_value)),
     ];
-    if let Some(n) = run.program_regions {
+    if let Some((major, n)) = run.program_regions {
         fields.push((
-            "openqasm3",
+            if major == 2 { "openqasm2" } else { "openqasm3" },
             Value::Object(vec![
                 ("regions", Value::Int(n)),
                 ("metrics", Value::str("static_native")),

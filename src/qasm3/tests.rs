@@ -2,7 +2,8 @@
 //! reparsing. Restore source wire order independently of local compaction.
 use super::*;
 use crate::{
-    optimize::{Level, PassName, SuperOptBounds},
+    circuit::Circuit,
+    optimize::{Level, Options, PassName, SuperOptBounds},
     unitary::circuits_equiv,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};

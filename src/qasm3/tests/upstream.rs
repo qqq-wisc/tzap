@@ -100,17 +100,19 @@ fn check(root: &Path, v31: bool) {
 #[test]
 #[ignore = "requires the spec/v3.0.0 checkout in TZAP_OPENQASM_30"]
 fn upstream_30() {
-    check(
-        Path::new(&std::env::var_os("TZAP_OPENQASM_30").unwrap()),
-        false,
-    );
+    let Some(root) = std::env::var_os("TZAP_OPENQASM_30") else {
+        eprintln!("Skipping upstream examples. Set TZAP_OPENQASM_30 to a release checkout.");
+        return;
+    };
+    check(Path::new(&root), false);
 }
 
 #[test]
 #[ignore = "requires the spec/v3.1.0 checkout in TZAP_OPENQASM_31"]
 fn upstream_31() {
-    check(
-        Path::new(&std::env::var_os("TZAP_OPENQASM_31").unwrap()),
-        true,
-    );
+    let Some(root) = std::env::var_os("TZAP_OPENQASM_31") else {
+        eprintln!("Skipping upstream examples. Set TZAP_OPENQASM_31 to a release checkout.");
+        return;
+    };
+    check(Path::new(&root), true);
 }

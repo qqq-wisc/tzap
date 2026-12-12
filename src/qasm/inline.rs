@@ -153,18 +153,17 @@ pub(super) fn call(
     evaluation: Evaluation<'_>,
     budget: &mut Budget,
     gates: &mut Vec<Gate>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let Evaluation { limits, angles } = evaluation;
     let (name, params, qubits) = definitions::call_parts(source, line)?;
     let callee = registry.lookup(name, line)?;
     let expressions = definitions::expressions(params, None, limits, line, angles)?;
-    let parameters = definitions::evaluate(&expressions, &[], line, angles)?;
     let args: SmallVec<[Operand; 3]> = definitions::comma_list(qubits)
         .map(|s| operand(s, registers, line, false))
         .collect::<Result<_, _>>()?;
     definitions::check_signature(
         name,
-        parameters.len(),
+        expressions.len(),
         args.len(),
         registry.signature(callee),
         line,
@@ -183,33 +182,38 @@ pub(super) fn call(
     let lanes = width.unwrap_or(1);
     // Both custom calls and native register broadcasts expand compact source.
     // Explicit indexed native calls remain outside the expansion budget.
-    let charged = if matches!(callee, Callable::Custom(_)) || width.is_some() {
-        let cost = registry.cost(callee);
-        if cost.gates == usize::MAX || cost.work == usize::MAX {
-            return Err(format!("line {line}: '{name}' expansion cost overflow"));
-        }
-        if cost.depth > limits.call_depth {
-            return Err(format!("line {line}: '{name}' call depth limit exceeded"));
-        }
-        let count = cost
-            .gates
-            .checked_mul(lanes)
-            .and_then(|n| n.checked_add(budget.gates))
-            .filter(|n| *n <= limits.expanded_gates)
-            .ok_or_else(|| format!("line {line}: '{name}' expanded gate limit exceeded"))?;
-        let work = cost
-            .work
-            .checked_mul(lanes)
-            .and_then(|n| n.checked_add(budget.work))
-            .filter(|n| *n <= limits.expansion_work)
-            .ok_or_else(|| format!("line {line}: '{name}' expansion work limit exceeded"))?;
-        Some((count, work))
-    } else {
-        None
-    };
-    // No instances means no alias constraint, retaining zero-width behavior.
+    let charged =
+        if !registry.fenced(callee) && (matches!(callee, Callable::Custom(_)) || width.is_some()) {
+            let cost = registry.cost(callee);
+            if cost.gates == usize::MAX || cost.work == usize::MAX {
+                return Err(format!("line {line}: '{name}' expansion cost overflow"));
+            }
+            if cost.depth > limits.call_depth {
+                return Err(format!("line {line}: '{name}' call depth limit exceeded"));
+            }
+            let count = cost
+                .gates
+                .checked_mul(lanes)
+                .and_then(|n| n.checked_add(budget.gates))
+                .filter(|n| *n <= limits.expanded_gates)
+                .ok_or_else(|| format!("line {line}: '{name}' expanded gate limit exceeded"))?;
+            let work = cost
+                .work
+                .checked_mul(lanes)
+                .and_then(|n| n.checked_add(budget.work))
+                .filter(|n| *n <= limits.expansion_work)
+                .ok_or_else(|| format!("line {line}: '{name}' expansion work limit exceeded"))?;
+            Some((count, work))
+        } else {
+            None
+        };
+    // Validate all operands before an unproved angle can fence the call.
     if lanes != 0 {
         distinct_operands(&args, name, line)?;
+    }
+    let parameters = definitions::evaluate(&expressions, &[], line, angles)?;
+    if registry.fenced(callee) {
+        return Ok(false);
     }
     if let Some((count, work)) = charged {
         gates
@@ -233,5 +237,5 @@ pub(super) fn call(
             )?,
         }
     }
-    Ok(())
+    Ok(true)
 }

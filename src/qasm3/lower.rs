@@ -56,6 +56,7 @@ impl<'a> Builder<'a> {
             }
         }
         p.regions.push(Region {
+            legacy: None,
             angle_widths: if circuit
                 .gates()
                 .iter()

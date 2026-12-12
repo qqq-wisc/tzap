@@ -97,14 +97,16 @@ def optimize_qasm(
     ``decompose_ccx`` also lowers CSWAP. ``superopt_gates`` is
     ``"auto"``, ``"base"``, or an explicit comma-separated synthesis basis.
 
-    OpenQASM 3 preserves control flow and applies passes to resolved gate
+    The program frontend preserves control flow and applies passes to gate
     sequences within basic blocks. Counts sum native operations statically.
-    Supply include_paths to enable local OpenQASM 3 files. Includes are
+    Supply include_paths to enable local OpenQASM files. Includes are
     expanded into the result. Use inline_custom_gates to expand eligible
     calls before optimization. Calibration and timing boundaries stay in
     the source. Synthesis bounds apply per execution of a gate.
 
-    OpenQASM 2 output uses only original ``qelib1.inc`` names: P and CP are
+    OpenQASM 2 programs preserve guards, barriers, and opaque calls.
+    Adjacent unitary operations with identical guards can optimize together.
+    Flat OpenQASM 2 output uses original ``qelib1.inc`` names. P and CP are
     written as ``u1``/``cu1``, and SX, SWAP, CSWAP, CRX, and CRY as exact
     expansions (CRX/CRY around ``crz``). Report metrics count those statements.
 

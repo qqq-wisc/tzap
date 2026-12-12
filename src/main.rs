@@ -655,12 +655,10 @@ fn read_circuit(
     ui: &Ui,
     label: &str,
     metrics: bool,
-    qasm: &str,
+    circuit: Circuit,
     bytes: Option<u64>,
     parse_start: Instant,
 ) -> Parsed {
-    let circuit = Circuit::from_qasm(qasm)
-        .unwrap_or_else(|e| ui.abort(&format!("Error parsing {label}: {e}")));
     let seconds = parse_start.elapsed().as_secs_f64();
     ui.finish_inline(&match bytes {
         Some(size) => format!("  Parsed {label} ({}) in {seconds:.3}s", fmt_size(size)),
@@ -797,6 +795,7 @@ fn finish(
 }
 
 fn run_program(
+    version: tzap::program::Version,
     ui: Ui,
     mut run: Run,
     json: bool,
@@ -804,9 +803,12 @@ fn run_program(
     source: &str,
     parse_start: Instant,
 ) {
-    if run.to_pbc || run.visualize_pbc.is_some() {
-        ui.abort("Error: PBC output and visualization are unavailable for OpenQASM 3 programs");
-    }
+    let major = version.number();
+    let label = if run.reads_stdin() {
+        "<stdin>"
+    } else {
+        &run.input_path
+    };
     let base = if run.reads_stdin() {
         std::path::Path::new(".")
     } else {
@@ -815,17 +817,24 @@ fn run_program(
             .unwrap_or(std::path::Path::new("."))
     };
     run.include_paths.insert(0, base.to_owned());
-    let resolved = tzap::qasm3::resolve_includes(source, &run.include_paths)
-        .unwrap_or_else(|e| ui.abort(&format!("Error parsing {}: {e}", run.input_path)));
-    let program = tzap::qasm3::parse_with_options(&resolved, run.inline_custom_gates)
-        .unwrap_or_else(|e| ui.abort(&format!("Error parsing {}: {e}", run.input_path)));
+    let resolved = version
+        .resolve_includes(source, &run.include_paths)
+        .unwrap_or_else(|e| ui.abort(&format!("Error parsing {label}: {e}")));
+    let program = version
+        .parse(&resolved, run.inline_custom_gates)
+        .unwrap_or_else(|e| ui.abort(&format!("Error parsing {label}: {e}")));
+    if run.to_pbc || run.visualize_pbc.is_some() {
+        ui.abort(&format!(
+            "Error: PBC output and visualization are unavailable for OpenQASM {major} programs"
+        ));
+    }
     let parse_seconds = parse_start.elapsed().as_secs_f64();
     for warning in program.warnings() {
         eprintln!("warning: {warning}");
     }
     let regions = program.regions().len();
     let qubits = (!program.has_unresolved_widths()).then(|| program.num_qubits());
-    ui.finish_inline(&format!("  Parsed OpenQASM 3 in {parse_seconds:.3}s"));
+    ui.finish_inline(&format!("  Parsed OpenQASM {major} in {parse_seconds:.3}s"));
     ui.info(&format!(
         "  {} · {} · {} (static counts)",
         qubits.map_or_else(|| "unknown qubit count".to_owned(), |n| count(n, "qubit")),
@@ -872,7 +881,7 @@ fn run_program(
             output_is_pbc: false,
             pbc_passes: &[],
             pbc: None,
-            program_regions: Some(regions),
+            program_regions: Some((major, regions)),
         };
         ui.write_stdout(&json::render(
             &info,
@@ -905,15 +914,18 @@ fn main() {
     ));
     let bare_pbc = run.to_pbc && run.options.passes.as_ref().is_some_and(Vec::is_empty);
     let (source, bytes, parse_start) = read_input(&ui, &run.input_path);
-    if tzap::qasm3::is_qasm3(&source) {
-        return run_program(ui, run, json, start, &source, parse_start);
-    }
+    let circuit = match tzap::program::Input::classify(&source) {
+        tzap::program::Input::Program(v) => {
+            return run_program(v, ui, run, json, start, &source, parse_start);
+        }
+        tzap::program::Input::Flat(c) => c,
+    };
     let label = if run.reads_stdin() {
         "<stdin>"
     } else {
         &run.input_path
     };
-    let parsed = read_circuit(&ui, label, bare_pbc, &source, bytes, parse_start);
+    let parsed = read_circuit(&ui, label, bare_pbc, circuit, bytes, parse_start);
     drop(source);
     // Said out loud only when the size decided it: a run nobody asked to
     // parallelize otherwise reaches the chunked progress box with no

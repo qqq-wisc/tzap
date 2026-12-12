@@ -144,12 +144,42 @@ statements are not capped. Checks and fallible
 reservation happen before implicit expansion. Angles use exact symbolic
 arithmetic; parameter binding does not reduce angles modulo a period. The parser
 rejects recursion, forward references, conflicting names, nonunitary bodies,
-barriers inside bodies, and unsupported includes or expressions. Errors contain
+barriers, classical guards, opaque calls and unsupported includes or expressions. Errors contain
 statement line numbers and a bounded call trace for parameter evaluation failures.
+
+## OpenQASM 2.0 programs
+
+Use `qasm::parse_program` for classical equality guards, opaque declarations,
+barriers, calls to `cu3` and interleaved declarations. The program parser
+keeps guarded measurements intact and groups only adjacent unitaries with
+the same guard. It preserves calls through barriers and opaque definitions.
+For trusted imports, call `qasm::resolve_includes(source, directories)` first.
+
+```rust
+use tzap::{qasm, optimize::{Level, Options}};
+
+let src = r#"OPENQASM 2.0;
+include "qelib1.inc";
+qreg q[1];
+creg c[1];
+measure q -> c;
+if(c==1) x q;
+if(c==1) x q;
+barrier q;"#;
+let program = qasm::parse_program(src).unwrap();
+let out = program.optimize(&Options { level: Level::O3, ..Default::default() }).unwrap();
+assert!(out.qasm.contains("measure q -> c;"));
+assert!(!out.qasm.contains("if("));
+assert!(out.qasm.contains("barrier q;"));
+```
+
+Both versions use `tzap::program::Program` and `tzap::program::Output`.
+The CLI and Python select the flat circuit path for compatible 2.0 input.
+PBC conversion is available only on that path.
 
 ## OpenQASM 3 programs
 
-Use `tzap::qasm3` for programs with classical state or control flow.
+Use `tzap::qasm3` for OpenQASM 3.0 and 3.1.
 
 ```rust
 use tzap::{qasm3, optimize::{Level, Options}};

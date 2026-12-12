@@ -358,7 +358,9 @@ gate outer a,b,c { inner c,a; ccx a,c,b; tdg b; inner b,c; }
         parse(result.qasm)
         # Resolve both alias views ourselves. SDKs differ on negative strides.
         body = result.qasm.split(alias)[1]
-        body = re.sub(r"rev\[(-?\d+)\]", lambda m: f"q[{view[int(m[1])]}]", body)
+        body = re.sub(
+            r"rev\[(-?\d+)\]", lambda m, view=view: f"q[{view[int(m[1])]}]", body
+        )
         actual = header + definitions + "qubit[4] q; " + body
         assert Operator(loads(reference)).equiv(
             Operator(loads(actual)), atol=1e-11, rtol=0

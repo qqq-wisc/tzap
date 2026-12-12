@@ -2,11 +2,13 @@
 //!
 //! Supports native Clifford+T, phase, axis/controlled rotations, SWAP/CSWAP,
 //! CX/CZ/CCX/CCZ, U/u2/u3/id lowering, measurement, reset, and registers.
-//! Custom `gate` definitions are fully inlined; unitary calls support register
-//! broadcasting. Parameters use exact symbolic scalars with scoped formals.
-//! Classical conditionals, opaque gates, barriers in gate bodies, and includes
-//! other than `qelib1.inc` are rejected. Top-level barriers are ignored.
+//! Use [parse_program] for classical guards, opaque operations, barriers,
+//! and interleaved declarations. [parse] produces a flat circuit only.
 
+mod blocks;
+pub use crate::program::{Output, Program};
+pub use blocks::resolve_includes;
+pub(crate) use blocks::{Emission, includes, is_legacy};
 mod definitions;
 pub(crate) use definitions::Native;
 mod expr;
@@ -58,18 +60,31 @@ pub fn parse(qasm: &str) -> Result<Circuit, String> {
 
 /// Parse using explicit expansion limits, without changing the circuit model.
 pub fn parse_with_limits(qasm: &str, limits: ParseLimits) -> Result<Circuit, String> {
-    parse_with(qasm, limits, false)
+    parse_with(qasm, limits, false, None)
 }
 
 /// Parse finite binary64 SDK literals without interpreting decimals as exact
 /// mathematical rationals. Custom bodies may bind those literals structurally.
 pub fn parse_numeric_sdk(qasm: &str) -> Result<Circuit, String> {
-    parse_with(qasm, ParseLimits::default(), true)
+    parse_with(qasm, ParseLimits::default(), true, None)
 }
 
-fn parse_with(qasm: &str, limits: ParseLimits, numeric_literals: bool) -> Result<Circuit, String> {
+/// Parse resolved OpenQASM 2.0 source as a set of independently optimizable regions.
+pub fn parse_program(qasm: &str) -> Result<Program<'_>, String> {
+    let mut program = Program::new(qasm, crate::program::Version::Two);
+    parse_with(qasm, ParseLimits::default(), false, Some(&mut program))?;
+    Ok(program)
+}
+
+fn parse_with(
+    qasm: &str,
+    limits: ParseLimits,
+    numeric_literals: bool,
+    mut program: Option<&mut Program>,
+) -> Result<Circuit, String> {
     let mut angles = AngleParser {
         numeric_literals,
+        program: program.is_some(),
         context: crate::angle::AngleContext::with_limits(crate::angle::Limits {
             max_depth: limits
                 .expression_depth
@@ -90,6 +105,8 @@ fn parse_with(qasm: &str, limits: ParseLimits, numeric_literals: bool) -> Result
     let mut num_cbits = 0usize;
     let mut gates = Vec::new();
     let mut seen_gate = false;
+    let mut first = true;
+    let mut block = blocks::Block::default();
     while let Some(statement) = scanner.next()? {
         let line_num = statement.line;
         let text = statement.text.trim();
@@ -97,15 +114,48 @@ fn parse_with(qasm: &str, limits: ParseLimits, numeric_literals: bool) -> Result
             continue;
         }
         let (keyword, rest) = scan::identifier(text);
+        if keyword == "OPENQASM" && !first {
+            return Err(format!(
+                "line {line_num}: OPENQASM must be the first statement"
+            ));
+        }
+        first = false;
+        let (guard, text, (keyword, rest)) = if keyword == "if" && program.is_some() {
+            let (guard, body) = blocks::guarded(rest.trim(), &cregisters, line_num)?;
+            (Some(guard), body, scan::identifier(body))
+        } else {
+            (None, text, (keyword, rest))
+        };
         let rest = rest.trim();
-        if keyword == "gate" {
-            if statement.end != b'{' {
+        if let Some(p) = program.as_deref_mut() {
+            if matches!(
+                keyword,
+                "gate"
+                    | "opaque"
+                    | "include"
+                    | "OPENQASM"
+                    | "barrier"
+                    | "qreg"
+                    | "creg"
+                    | "measure"
+                    | "reset"
+            ) {
+                block.finish(p, &mut gates, &registers, registry.library);
+            } else {
+                block.begin(guard, p, &mut gates, &registers, registry.library);
+            }
+        }
+        if keyword == "gate" || (keyword == "opaque" && program.is_some()) {
+            if keyword == "opaque" && statement.end != b';' {
+                return Err(format!("line {line_num}: invalid opaque declaration"));
+            }
+            if keyword == "gate" && statement.end != b'{' {
                 return Err(format!("line {line_num}: gate definition missing '{{'"));
             }
             registry.define(
                 rest,
                 line_num,
-                &mut scanner,
+                (keyword == "gate").then_some(&mut scanner),
                 &registers,
                 &cregisters,
                 Evaluation {
@@ -128,14 +178,33 @@ fn parse_with(qasm: &str, limits: ParseLimits, numeric_literals: bool) -> Result
             }
             "include" => {
                 if rest != "\"qelib1.inc\"" {
+                    if program.is_some() {
+                        return Err(format!(
+                            "line {line_num}: unresolved include {rest}. Inline the definitions or supply an include path."
+                        ));
+                    }
                     return Err(format!(
                         "line {line_num}: unsupported include (expected include \"qelib1.inc\")"
                     ));
                 }
+                registry.import_library(
+                    line_num,
+                    Evaluation {
+                        limits,
+                        angles: &mut angles,
+                    },
+                )?;
             }
-            "barrier" => (), // Existing top-level behavior; rejected in definitions.
+            "barrier" => {
+                if program.is_none() {
+                    return Err(format!(
+                        "line {line_num}: barrier requires qasm::parse_program"
+                    ));
+                }
+                blocks::barrier(rest, &registers, line_num)?;
+            }
             "qreg" | "creg" => {
-                if seen_gate {
+                if seen_gate && program.is_none() {
                     return Err(format!("line {line_num}: {keyword} declaration after gate"));
                 }
                 let open = rest
@@ -150,6 +219,11 @@ fn parse_with(qasm: &str, limits: ParseLimits, numeric_literals: bool) -> Result
                     return Err(format!("line {line_num}: invalid {keyword} declaration"));
                 }
                 if registry.contains(name)
+                    || (program.is_some()
+                        && registers
+                            .iter()
+                            .chain(&cregisters)
+                            .any(|(n, _, _)| n == name))
                     || (if keyword == "qreg" {
                         &registers
                     } else {
@@ -184,37 +258,78 @@ fn parse_with(qasm: &str, limits: ParseLimits, numeric_literals: bool) -> Result
             }
             "measure" => {
                 seen_gate = true;
+                if let Some(p) = program.as_deref_mut() {
+                    let (q, c) = rest
+                        .split_once("->")
+                        .ok_or_else(|| format!("line {line_num}: measure missing '->'"))?;
+                    let width = operand_width(q, &registers, line_num, false)?;
+                    if width != operand_width(c, &cregisters, line_num, true)? {
+                        return Err(format!("line {line_num}: measure operand size mismatch"));
+                    }
+                    p.fixed.gates += width;
+                    p.fixed.depth += 1;
+                    p.fixed_set.insert(GateKind::Measure);
+                    continue;
+                }
                 for (qubit, cbit) in parse_measure(rest, &registers, &cregisters, line_num)? {
                     gates.push(Gate::measure { qubit, cbit });
                 }
             }
             "reset" => {
                 seen_gate = true;
+                if let Some(p) = program.as_deref_mut() {
+                    p.fixed.gates += operand_width(rest, &registers, line_num, false)?;
+                    p.fixed.depth += 1;
+                    p.fixed_set.insert(GateKind::Reset);
+                    continue;
+                }
                 for q in expand_qubit_operand(rest, &registers, line_num)? {
                     gates.push(Gate::reset(q));
                 }
             }
             _ => {
                 seen_gate = true;
-                if inline::native_indexed(
+                let before = gates.len();
+                let expanded = if inline::native_indexed(
                     keyword, rest, line_num, &registry, &registers, &mut gates,
                 )? {
-                    continue;
+                    true
+                } else {
+                    angles.unproved = false;
+                    let result = inline::call(
+                        text,
+                        line_num,
+                        &registry,
+                        &registers,
+                        Evaluation {
+                            limits,
+                            angles: &mut angles,
+                        },
+                        &mut budget,
+                        &mut gates,
+                    );
+                    if result.is_err() && angles.unproved && program.is_some() {
+                        // A later parameter in a nested expansion was uncertain.
+                        // Roll back the whole call, even the known prefix.
+                        gates.truncate(before);
+                        false
+                    } else {
+                        result?
+                    }
+                };
+                if let Some(p) = program.as_deref_mut() {
+                    if expanded {
+                        block.record(statement.span);
+                    } else {
+                        block.finish(p, &mut gates, &registers, registry.library);
+                    }
                 }
-                inline::call(
-                    text,
-                    line_num,
-                    &registry,
-                    &registers,
-                    Evaluation {
-                        limits,
-                        angles: &mut angles,
-                    },
-                    &mut budget,
-                    &mut gates,
-                )?;
             }
         }
+    }
+    if let Some(p) = program {
+        block.finish(p, &mut gates, &registers, registry.library);
+        p.num_qubits = num_qubits;
     }
     let mut circuit = Circuit::with_cbits(num_qubits, num_cbits);
     circuit.gates = gates;
@@ -426,6 +541,8 @@ fn write_statement(s: &mut String, gate: &Gate) {
 
 #[derive(Default)]
 struct AngleParser {
+    program: bool,
+    unproved: bool,
     numeric_literals: bool,
     context: crate::angle::AngleContext,
     cache: rustc_hash::FxHashMap<String, crate::angle::Angle>,
@@ -490,6 +607,25 @@ fn find_matching_paren(s: &str) -> Option<usize> {
     None
 }
 
+fn operand_width(
+    s: &str,
+    regs: &[(String, usize, usize)],
+    line: usize,
+    classical: bool,
+) -> Result<usize, String> {
+    if s.contains(',') {
+        return if classical {
+            resolve_cbits(s, regs, line).map(|v| v.len())
+        } else {
+            resolve_qubits(s, regs, line).map(|v| v.len())
+        };
+    }
+    match inline::operand(s, regs, line, classical)? {
+        inline::Operand::Indexed(_) => Ok(1),
+        inline::Operand::Register { width, .. } => Ok(width),
+    }
+}
+
 /// Parse a measure statement body (without the `measure ` prefix) and return one or more
 /// (qubit, cbit) pairs. Supports both the indexed form `measure q[i] -> c[j];` and the
 /// register-broadcast form `measure q -> c;` (per OpenQASM 2.0 §3.4, broadcast requires
@@ -534,6 +670,11 @@ fn expand_qubit_operand(
         .iter()
         .find(|(n, _, _)| n == s)
         .ok_or_else(|| format!("line {line_num}: unknown register '{s}'"))?;
+    if *size > ParseLimits::default().expanded_gates {
+        return Err(format!(
+            "line {line_num}: register expansion limit exceeded"
+        ));
+    }
     Ok((*offset..*offset + *size).map(|q| q as Qubit).collect())
 }
 
@@ -550,6 +691,11 @@ fn expand_cbit_operand(
         .iter()
         .find(|(n, _, _)| n == s)
         .ok_or_else(|| format!("line {line_num}: unknown classical register '{s}'"))?;
+    if *size > ParseLimits::default().expanded_gates {
+        return Err(format!(
+            "line {line_num}: register expansion limit exceeded"
+        ));
+    }
     Ok((*offset..*offset + *size).map(|c| c as CBit).collect())
 }
 

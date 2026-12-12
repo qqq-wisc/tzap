@@ -32,7 +32,6 @@ fn headerless_legacy_names_remain_legal_in_registers_and_gates() {
         assert!(!is_qasm3(&src), "{src}");
     }
     for s in [
-        "qreg bit[2]; creg m[2]; h bit; barrier bit; h bit; measure bit -> m; reset bit;",
         "qreg q[2]; gate box(angle) a { rz(angle/2) a; } box(pi) q;",
         "include \"qelib1.inc\"; qreg q[1]; /* $0 */ rz(1/2) q; // qubit x;",
         "qreg q[3]; u3(pi,0,pi) q; crx(1/3) q[2],q[1]; cswap q[2],q[1],q[0];",
@@ -49,13 +48,7 @@ fn headerless_legacy_names_remain_legal_in_registers_and_gates() {
 
 #[test]
 fn explicit_versions_and_parser_errors_are_never_reinterpreted() {
-    for body in [
-        "qubit a;",
-        "if(c==1) x q[0];",
-        "include \"stdgates.inc\";",
-        "x q[1];",
-        "unknown q;",
-    ] {
+    for body in ["qubit a;", "x q[1];", "unknown q;"] {
         let src = format!("OPENQASM 2.0; qreg q[1]; creg c[1]; {body}");
         let error = Circuit::from_qasm(&src).unwrap_err();
         let run = cli(&src).failed(&src);
