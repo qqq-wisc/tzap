@@ -65,3 +65,11 @@ def test_independent_qiskit_operator_oracle():
         source += "\n".join(rng.choices(gates, k=24))
         output = tzap.optimize_qasm(source, level="O1", fixpoint=True).qasm
         assert Operator(loads(source)).equiv(Operator(loads(output))), (source, output)
+
+
+def test_unresolved_include_names_the_file_and_line():
+    source = HEADER + 'qubit q; h q; h q;\ninclude "hardware.inc";'
+    with pytest.raises(
+        tzap.QasmError, match=r"line 4: unresolved include 'hardware\.inc'"
+    ):
+        tzap.optimize_qasm(source, level="O1")

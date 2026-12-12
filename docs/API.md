@@ -200,9 +200,9 @@ that body even if the replacement contains zero or several gates.
   `gate ccz a,b,c { h c; ccx a,b,c; h c; }`. Its definition is preserved.
   Timed statements, boxes, calibration bodies, and calibrated gate names
   are preserved. Subroutines stay intact when the source uses `durationof`.
-  An include other than `stdgates.inc` can provide calibrations for any
-  gate. In this case tzap preserves the gate calls throughout the program.
-  It does not read external files.
+- The frontend provides `stdgates.inc`. Other includes cause a parse error
+  with the file name and line number. Inline the definitions before running
+  tzap. The frontend does not read external files.
 - This is a source optimizer. It checks syntax and resolved gate operands
   but leaves general classical type checking, external linking, and scheduling
   to the target compiler. Decomposition applies only to eligible regions.
@@ -222,6 +222,12 @@ casts, calls, and unsupported arithmetic stay in source. This model does
 not simulate target-specific floating-point or gate-binding rounding.
 Rotation synthesis bounds apply per gate execution. A loop can repeat a
 synthesized gate arbitrarily often, so no program-wide bound is reported.
+
+Register widths must be compile-time constants. If tzap cannot evaluate a
+width, operations on that register stay in the source. In this case
+`Program::has_unresolved_widths()` returns true, `Program::num_qubits()`
+counts only resolved qubits, and the CLI reports `null` for `input.qubits`
+in JSON.
 
 Counts are static. They sum the native operations in each region once,
 plus resolved measurements and resets. Opaque statements do not contribute

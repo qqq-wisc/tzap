@@ -134,6 +134,21 @@ It also accepts array concatenation in array initializers and assignments, as sp
 [Types and Casting](https://openqasm.com/versions/3.1/language/types.html).
 The reference grammar only lists `++` in alias expressions.
 
+## Parameters and register widths
+
+A gate angle can be a run-time input. The example above uses `theta` this way.
+A [register width must be a compile-time constant](https://openqasm.com/versions/3.1/language/types.html#compile-time-constants).
+For example, `const uint[8] n = 4; qubit[n] data;` declares four qubits.
+An `input uint[8] n` cannot supply that width in OpenQASM 3.1.
+
+The target compiler can sometimes evaluate a constant expression that tzap cannot evaluate.
+For example, tzap leaves the shift in `const uint[8] n = 1 << 2;` in the source.
+If the program declares `qubit[n] data;`, tzap preserves operations on `data`, including `data[0]`.
+It can still optimize separate runs of gates on registers of known width.
+
+In this case, the CLI reports an unknown qubit count.
+The JSON field `input.qubits` is `null`. The native gate counts cover only resolved operations.
+
 ## How tzap identifies qubits
 
 A source operand has a spelling and a storage location. Different spellings can refer to the same qubit.
@@ -167,9 +182,11 @@ It shares the native gate table with the 2.0 parser.
 The 3.1 writer can emit `sx`, `swap`, `cswap`, `crx`, and `cry` directly.
 It can write a native CCZ as `ctrl(2) @ z`.
 
-Other includes stay in the source. The optimizer does not open those files.
-An unknown file can supply a calibration for any gate.
-For this reason, an unresolved include disables gate rewrites throughout the program.
+For any other include, tzap stops before it runs the passes.
+The diagnostic gives the line number and the file name. The CLI leaves the output file untouched.
+Python raises `tzap.QasmError`. To optimize the program, replace the include with the definitions from the file.
+The optimizer does not search the file system for includes.
+
 A program that uses only the built-in `U` and `gphase` operations needs no added include.
 
 | Operation | Treatment |
@@ -202,7 +219,7 @@ The field `openqasm3.metrics` identifies the counts as `static_native`.
 Depth is the sum of local depths. It does not predict elapsed time.
 A synthesis error bound applies to one execution of a gate. A loop may execute that gate many times.
 
-The target compiler remains responsible for general type checks, external files, and scheduling.
+The target compiler remains responsible for general type checks and scheduling.
 PBC conversion and visualization require OpenQASM 2 input.
 
 ## Where to inspect the implementation

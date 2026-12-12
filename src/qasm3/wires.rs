@@ -40,7 +40,6 @@ enum Storage {
 pub(super) struct Scope<'a> {
     pub constants: Constants<'a>,
     pub custom: HashSet<&'a str>,
-    pub external: bool,
     pub standard: bool,
     pub in_subroutine: bool,
     registers: HashMap<&'a str, Register<'a>>,
@@ -58,7 +57,6 @@ impl<'a> Scope<'a> {
         Self {
             constants: self.constants.clone(),
             custom: self.custom.clone(),
-            external: self.external,
             standard: self.standard,
             in_subroutine: true,
             // Not every constant can be evaluated (e.g. bit strings).
@@ -198,9 +196,6 @@ impl<'a> Scope<'a> {
             return Ok(Some(vec![(Wire(0, Index::Fixed(n)), name.to_string())]));
         }
         let Some(&kind) = self.storage.get(name) else {
-            if self.external {
-                return Ok(None);
-            }
             return Err(format!("unknown operand '{name}'"));
         };
         if kind == Storage::Unknown {

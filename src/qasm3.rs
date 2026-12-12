@@ -33,6 +33,7 @@ pub struct Program<'a> {
     source: &'a str,
     regions: Vec<Region>,
     num_qubits: usize,
+    unresolved_widths: bool,
     hardware: std::collections::HashSet<usize>,
     fixed: Metrics,
     fixed_set: GateSet,
@@ -78,6 +79,7 @@ pub fn parse(source: &str) -> Result<Program<'_>, String> {
         source,
         regions: vec![],
         num_qubits: 0,
+        unresolved_widths: false,
         hardware: Default::default(),
         fixed: Metrics::default(),
         fixed_set: GateSet::EMPTY,
@@ -89,14 +91,8 @@ pub fn parse(source: &str) -> Result<Program<'_>, String> {
     // A defcal can change the meaning of an otherwise standard invocation.
     let mut scope = wires::Scope::default();
     for s in &block {
-        match s.kind {
-            Kind::Calibration(name) => {
-                scope.custom.insert(name);
-            }
-            // Unresolved includes may supply calibrations, even for
-            // otherwise standard gates used before the include.
-            Kind::Include(name) if name != "stdgates.inc" => scope.external = true,
-            _ => {}
+        if let Kind::Calibration(name) = s.kind {
+            scope.custom.insert(name);
         }
     }
     p.lower(&block, scope, true)?;
@@ -115,7 +111,13 @@ impl Program<'_> {
         }
     }
 
-    /// Global virtual register widths plus distinct resolved hardware operands.
+    /// True when a global quantum register has a width we cannot evaluate.
+    pub fn has_unresolved_widths(&self) -> bool {
+        self.unresolved_widths
+    }
+
+    /// Sum of resolved global register widths and distinct resolved hardware
+    /// operands. This is a lower bound when [Self::has_unresolved_widths] is true.
     pub fn num_qubits(&self) -> usize {
         self.num_qubits.saturating_add(self.hardware.len())
     }

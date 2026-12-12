@@ -811,10 +811,11 @@ fn run_program(
         .unwrap_or_else(|e| ui.abort(&format!("Error parsing {}: {e}", run.input_path)));
     let parse_seconds = parse_start.elapsed().as_secs_f64();
     let regions = program.regions().len();
+    let qubits = (!program.has_unresolved_widths()).then(|| program.num_qubits());
     ui.finish_inline(&format!("  Parsed OpenQASM 3 in {parse_seconds:.3}s"));
     ui.info(&format!(
         "  {} · {} · {} (static counts)",
-        count(program.num_qubits(), "qubit"),
+        qubits.map_or_else(|| "unknown qubit count".to_owned(), |n| count(n, "qubit")),
         count(program.gate_count(), "native gate"),
         count(regions, "gate region")
     ));
@@ -848,7 +849,7 @@ fn run_program(
         let info = RunInfo {
             input_path: (!run.reads_stdin()).then_some(run.input_path.as_str()),
             input_bytes: Some(source.len() as u64),
-            input_qubits: program.num_qubits(),
+            input_qubits: qubits,
             input_gate_set: program.gate_set(),
             parse_seconds,
             output_path: run.output_path.as_deref(),
@@ -1013,7 +1014,7 @@ fn main() {
             input_path: (!run.reads_stdin()).then_some(run.input_path.as_str()),
             program_regions: None,
             input_bytes: parsed.bytes,
-            input_qubits: parsed.circuit.num_qubits,
+            input_qubits: Some(parsed.circuit.num_qubits),
             input_gate_set: parsed.circuit.gate_set(),
             parse_seconds: parsed.seconds,
             output_path: run.output_path.as_deref(),

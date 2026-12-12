@@ -37,6 +37,8 @@ fn dispatch_legacy_registers_and_headerless_features() {
     ] {
         assert!(!is_qasm3(source), "{source}");
     }
+    // A 3.x marker selects the program parser even if the import will fail.
+    assert!(is_qasm3("include \"qelib1.inc\"; qreg q[1]; bit b;"));
     for source in [
         "barrier $0;",
         "measure $0;",
@@ -48,7 +50,6 @@ fn dispatch_legacy_registers_and_headerless_features() {
         "qreg q[1]; creg c[1]; c = measure q;",
         "qreg q[1]; if (true) { x q; }",
         "qreg q[1]; { reset q; }",
-        "include \"qelib1.inc\"; qreg q[1]; bit b;",
         "qreg q[1]; qreg r[1]; let both = q ++ r;",
         "qreg q[1]; x q; f();",
         "f(1.0) + 4;",

@@ -26,7 +26,7 @@ struct Operation {
 impl Operation {
     fn resolve(call: &Call<'_>, scope: &Scope<'_>) -> Result<Option<Self>, String> {
         use Native::*;
-        if scope.custom.contains(call.name) || scope.custom.contains("U") || scope.external {
+        if scope.custom.contains(call.name) || scope.custom.contains("U") {
             return Ok(None);
         }
         let Some(mut gate) = Native::lookup(match call.name {
@@ -348,6 +348,13 @@ impl Program<'_> {
             }
             match &stmt.kind {
                 Kind::Include("stdgates.inc") => scope.standard = true,
+                // An external file can supply calibrations for any gate.
+                // Fail before running passes or writing any output.
+                Kind::Include(name) => {
+                    return Err(line_error(format!(
+                        "unresolved include '{name}': tzap only provides stdgates.inc. Inline the external definitions before optimizing."
+                    )));
+                }
                 Kind::NativeCcz => {
                     if stmt.annotated
                         || !scope.standard
@@ -382,6 +389,7 @@ impl Program<'_> {
                         self.fixed_set.insert(crate::circuit::GateKind::Measure);
                     }
                     if global {
+                        self.unresolved_widths |= n == 0 && matches!(d.ty, "qubit" | "qreg");
                         self.num_qubits = self.num_qubits.saturating_add(n)
                     }
                 }

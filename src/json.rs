@@ -166,7 +166,7 @@ pub(crate) struct RunInfo<'a> {
     /// The input as named on the command line, or `None` for stdin.
     pub(crate) input_path: Option<&'a str>,
     pub(crate) input_bytes: Option<u64>,
-    pub(crate) input_qubits: usize,
+    pub(crate) input_qubits: Option<usize>,
     pub(crate) input_gate_set: GateSet,
     pub(crate) parse_seconds: f64,
     /// The output destination as named on the command line: a path, `"-"`
@@ -364,7 +364,7 @@ pub(crate) fn render(
                     "bytes",
                     Value::some(run.input_bytes, |bytes| Value::Int(bytes as usize)),
                 ),
-                ("qubits", Value::Int(run.input_qubits)),
+                ("qubits", Value::some(run.input_qubits, Value::Int)),
                 ("gate_set", gate_set_value(run.input_gate_set)),
                 ("parse_seconds", Value::Float(run.parse_seconds)),
             ]),

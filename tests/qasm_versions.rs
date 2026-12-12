@@ -1,7 +1,7 @@
 //! Version selection must preserve the legacy parser, serializer and errors.
 #[path = "support/mod.rs"]
 mod support;
-use support::Tzap;
+use support::{Json, Tzap};
 use tzap::{
     circuit::Circuit,
     optimize::{Options, PassName, optimize},
@@ -105,8 +105,6 @@ fn same_spelling_has_different_division_semantics_by_version() {
 fn source_context_controls_whether_gates_can_be_reemitted() {
     let header = "OPENQASM 3.1; include \"stdgates.inc\"; ";
     for body in [
-        "qubit q; include \"hardware.inc\"; h q; h q;",
-        "qubit q; h q; h q; include \"pulses.inc\";",
         "qubit q; const float a=pi/4; if (true) { float pi=0.0; h q; h q; rx(a) q; }",
         "def f(qubit q) { h q; h q; } qubit r; duration t = durationof({ f(r); });",
     ] {
@@ -151,4 +149,69 @@ fn unprintable_denominator_keeps_the_entire_original_run() {
     let out = parse(s).unwrap().optimize(&cancel()).unwrap();
     assert_eq!(out.qasm, s.replace("x q; x q;", ""));
     assert_eq!(out.report.output.gates, 6);
+}
+
+#[test]
+fn unresolved_includes_fail_before_any_output() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("out.qasm");
+    std::fs::write(&dest, "untouched").unwrap();
+    for source in [
+        "OPENQASM 3.0;\ninclude 'hardware.inc';\nqubit q; h q; h q;",
+        "OPENQASM 3.1; include \"stdgates.inc\"; qubit q; h q; h q;\ninclude \"hardware.inc\";",
+        "qubit q;\ninclude \"hardware.inc\";",
+    ] {
+        let err = parse(source).err().expect("unresolved include");
+        assert!(
+            err.contains("line 2: unresolved include 'hardware.inc'"),
+            "{err}"
+        );
+        assert!(
+            err.contains("stdgates.inc") && err.contains("Inline"),
+            "{err}"
+        );
+        let run = cli(source).failed(source);
+        assert!(run.stdout.is_empty() && run.stderr.contains(&err));
+        let run = Tzap::new(&["-", "--json", "-o", dest.to_str().unwrap()])
+            .stdin(source)
+            .run()
+            .failed(source);
+        assert!(run.stdout.is_empty() && run.stderr.contains(&err));
+        assert_eq!(std::fs::read_to_string(&dest).unwrap(), "untouched");
+    }
+}
+
+#[test]
+fn unresolved_width_is_not_zero_and_does_not_disable_independent_regions() {
+    let src = "OPENQASM 3.1; include \"stdgates.inc\";
+const uint[8] n = 1 << 2; qubit[n] data; qubit anc;
+h anc; h anc; x data; x data; h data[0]; h data[0]; z anc; z anc;";
+    let p = parse(src).unwrap();
+    assert!(p.has_unresolved_widths());
+    assert_eq!(p.num_qubits(), 1);
+    assert_eq!(p.regions().len(), 2);
+    let out = p.optimize(&cancel()).unwrap();
+    assert_eq!(
+        out.qasm,
+        src.replace("h anc; h anc;", "")
+            .replace("z anc; z anc;", "")
+    );
+    for (src, expected) in [
+        (src.to_owned(), None),
+        (src.replace("1 << 2", "4"), Some(5)),
+    ] {
+        let run = Tzap::new(&["-", "--json", "-O1"])
+            .stdin(&src)
+            .run()
+            .ok(&src);
+        let json = Json::parse(&run.stdout);
+        let count = json.at("input/qubits");
+        match expected {
+            None => {
+                assert!(count.is_null());
+                assert!(run.stderr.contains("unknown qubit count"), "{}", run.stderr);
+            }
+            Some(n) => assert_eq!(count.as_usize(), n),
+        }
+    }
 }
