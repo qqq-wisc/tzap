@@ -179,6 +179,13 @@ fn _optimize_qasm(
         superopt_gates: SuperOptGates::parse(superopt_gates).map_err(PyValueError::new_err)?,
     };
 
+    if crate::qasm3::is_qasm3(qasm) {
+        let program = crate::qasm3::parse(qasm).map_err(QasmError::new_err)?;
+        let result = py
+            .detach(|| program.optimize(&options))
+            .map_err(|error| OptimizationError::new_err(error.to_string()))?;
+        return Ok((result.qasm, raw_report(result.report)));
+    }
     let circuit = Circuit::from_qasm(qasm).map_err(QasmError::new_err)?;
     let (optimized, report) = py
         .detach(|| optimize(&circuit, &options))

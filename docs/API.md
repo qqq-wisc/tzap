@@ -81,7 +81,7 @@ Each optimization pipeline owns an arithmetic context; parallel workers own
 independent contexts. `Pass::run_with_state` accepts a `PassState` for shared
 interning and configurable `Limits`. Values survive that context's destruction.
 
-### QASM I/O
+### OpenQASM 2 circuit I/O
 
 QASM decimal literals and expressions are exact: `0.1+0.2` means `3/10`.
 `sin`, `cos`, `tan`, `exp`, `ln`, `sqrt`, and integer powers remain symbolic.
@@ -146,6 +146,82 @@ arithmetic; parameter binding does not reduce angles modulo a period. The parser
 rejects recursion, forward references, conflicting names, nonunitary bodies,
 barriers inside bodies, and unsupported includes or expressions. Errors contain
 statement line numbers and a bounded call trace for parameter evaluation failures.
+
+## OpenQASM 3 programs
+
+Use `tzap::qasm3` for programs with classical state or control flow.
+
+```rust
+use tzap::{qasm3, optimize::{Level, Options}};
+
+let source = r#"OPENQASM 3.1;
+include "stdgates.inc";
+qubit[2] q;
+bit b = measure q[0];
+switch (int(b)) {
+    case 0 { h q[1]; h q[1]; }
+    default { t q[1]; t q[1]; }
+}
+"#;
+let program = qasm3::parse(source)?;
+assert_eq!(program.regions().len(), 2);
+let output = program.optimize(&Options { level: Level::O1, ..Default::default() })?;
+assert!(output.qasm.contains("s q[1];"));
+assert_eq!(output.report.output.gates, 2); // measurement and S
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The frontend follows the [3.1 grammar](https://openqasm.com/versions/3.1/grammar/index.html).
+`OPENQASM 3;` and `OPENQASM 3.0;` select 3.0. Switch statements and standalone
+scopes require 3.1. Without a header, `qasm3::parse` defaults to 3.1. The CLI
+and Python detect distinctive 3.x syntax and default to 2.0 for ambiguous
+legacy inputs. Include the version for reliable dispatch.
+
+### What gets optimized
+
+`Program::source` borrows the original text. Each `Program::regions` circuit
+uses its own dense qubit numbering. `Program::optimize` and `optimize_with`
+map results back to source operands and preserve the rest of the program.
+They visit branch arms, loop bodies, nested scopes, and eligible `def` bodies
+independently. They never unroll a loop or move gates across a control-flow
+edge. A replacement for an unbraced conditional or loop body stays inside
+that body even if the replacement contains zero or several gates.
+
+- The [standard library](https://openqasm.com/versions/3.1/language/standard_library.html)
+  uses native circuit gates. The frontend resolves broadcasts, constant
+  slices and aliases, physical labels, and simple loop indices. It splits
+  runs when subscripts may alias. Supported modifiers include inverses,
+  bounded integer powers, and controls with known native equivalents.
+  A native CCZ can be emitted as `ctrl(2) @ z`.
+- Classical statements, measurements, resets, barriers, pragmas, annotations,
+  and unresolved calls end a run. Custom gate definitions and calls stay
+  intact because a controlled call can observe the body's global phase.
+  The exception is a call to a verified native CCZ definition, such as
+  `gate ccz a,b,c { h c; ccx a,b,c; h c; }`. Its definition is preserved.
+  Timed statements, boxes, calibration bodies, and calibrated gate names
+  are preserved. Subroutines stay intact when the source uses `durationof`.
+  Other includes remain in the source and are not loaded from disk.
+- This is a source optimizer. It checks syntax and resolved gate operands
+  but leaves general classical type checking, external linking, and scheduling
+  to the target compiler. Decomposition applies only to eligible regions.
+  PBC conversion and visualization reject OpenQASM 3 input.
+
+### Parameters and reporting
+
+For eligible logical gate parameters, tzap treats decimal literals and
+multiples of pi as exact mathematical values. Integer division truncates.
+Explicit `angle[n]` constants can enter a pass when representable exactly
+as ticks, with modular addition and truncating division. Runtime parameters,
+casts, calls, and unsupported arithmetic stay in source. This model does
+not simulate target-specific floating-point or gate-binding rounding.
+Rotation synthesis bounds apply per gate execution. A loop can repeat a
+synthesized gate arbitrarily often, so no program-wide bound is reported.
+
+Counts are static. They sum the native operations in each region once,
+plus resolved measurements and resets. Opaque statements do not contribute
+to those counts. Depth sums local depths and does not estimate scheduled
+latency. The CLI's JSON report adds `openqasm3.regions` and
+`openqasm3.metrics`. Python's `optimize_qasm` returns the same static metrics.
 
 ## Optimizing
 

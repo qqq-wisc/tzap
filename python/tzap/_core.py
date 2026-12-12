@@ -83,7 +83,7 @@ def optimize_qasm(
     superopt_murm_entries: int | None = None,
     superopt_gates: str = "auto",
 ) -> OptimizationResult:
-    """Optimize an OpenQASM 2 program with tzap.
+    """Optimize an OpenQASM 2.0, 3.0, or 3.1 program with tzap.
 
     ``level`` accepts ``"O1"``, ``"O2"``, ``"O3"`` (the default), or
     ``"Osuper"``. Supplying ``passes`` replaces the level's default pipeline.
@@ -95,7 +95,12 @@ def optimize_qasm(
     ``decompose_ccx`` also lowers CSWAP. ``superopt_gates`` is
     ``"auto"``, ``"base"``, or an explicit comma-separated synthesis basis.
 
-    The returned OpenQASM uses only original ``qelib1.inc`` names: P and CP are
+    OpenQASM 3 preserves control flow and applies passes to resolved gate
+    sequences within basic blocks. Counts sum native operations statically.
+    Custom gate bodies, runtime operations, and timing constraints stay in
+    the source. Synthesis bounds apply per execution of a gate.
+
+    OpenQASM 2 output uses only original ``qelib1.inc`` names: P and CP are
     written as ``u1``/``cu1``, and SX, SWAP, CSWAP, CRX, and CRY as exact
     expansions (CRX/CRY around ``crz``). Report metrics count those statements.
 

@@ -668,7 +668,7 @@ fn print_help(ui: &Ui) {
     out.push('\n');
     out.push_str(&format!("  {heading}ARGS{reset}\n"));
     out.push_str(&format!(
-        "    {bold}<input.qasm>{reset}     Input OpenQASM 2.0 file, or - for stdin\n"
+        "    {bold}<input.qasm>{reset}     Input OpenQASM 2.0, 3.0, or 3.1 file, or - for stdin\n"
     ));
     out.push_str(&format!(
         "    {bold}[output]{reset}         Output file, or - for stdout (no output if omitted)\n"

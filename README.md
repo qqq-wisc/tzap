@@ -135,6 +135,37 @@ See the [PBC guide](docs/pbc.md) for the format, options, and examples.
 
 ## Circuit support
 
+### OpenQASM 3.1 and 3.0
+
+The CLI and Python `tzap.optimize_qasm` accept OpenQASM 3 programs and return
+the same language version. In Rust, use [`tzap::qasm3::parse`](docs/API.md#openqasm-3-programs).
+For example, running `tzap in.qasm -O1 -o out.qasm` on this program cancels
+the two Hadamards only in the first arm and folds the two T gates in the other.
+
+```qasm
+OPENQASM 3.1;
+include "stdgates.inc";
+qubit[2] q;
+bit flag = measure q[0];
+if (flag) {
+    h q[1];
+    h q[1];
+} else {
+    t q[1];
+    t q[1];
+}
+```
+
+Each pass operates on straight-line runs of resolved gates within one basic
+block. Control flow, classical computation, measurement destinations, resets,
+barriers, and timing constraints stay in place. Native gates such as `swap`,
+`sx`, `crx`, and `cswap` stay native. Runtime-dependent and custom calls
+can remain unchanged, including when requesting decomposition. The
+[program API](docs/API.md#openqasm-3-programs) describes the optimization
+boundaries, numerical assumptions, and static metrics. PBC requires OpenQASM 2.
+
+### OpenQASM 2.0
+
 tzap supports a subset of OpenQASM 2.0:
 
 - **Gates:** `h`, `x`, `z`, `s`, `sdg`, `t`, `tdg`, `p` (`u1`), `y`, `sx`, `rx`, `ry`, `rz`, `swap`, `cx`, `cy`, `ch`, `cp` (`cu1`), `crx`, `cry`, `crz`, `cswap`, `ccx`, `ccz`, `cz`, `U`, `CX`, `u2`, `u3`, `id`, `measure`, `reset`

@@ -8,6 +8,7 @@
 //! other than `qelib1.inc` are rejected. Top-level barriers are ignored.
 
 mod definitions;
+pub(crate) use definitions::Native;
 mod expr;
 #[cfg(test)]
 mod gate_tests;

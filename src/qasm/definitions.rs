@@ -10,7 +10,7 @@ use std::collections::HashMap;
 pub(super) type Values = SmallVec<[Angle; 3]>;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Native {
+pub(crate) enum Native {
     H,
     X,
     Z,
@@ -91,7 +91,7 @@ impl Native {
             _ => (0, 1),
         }
     }
-    fn emitted(self) -> usize {
+    pub(crate) fn emitted(self) -> usize {
         match self {
             Self::Id => 0,
             Self::U | Self::U2 => 3,

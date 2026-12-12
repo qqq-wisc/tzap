@@ -36,12 +36,14 @@ struct Terminal {
     /// report from shouldn't pay for the bookkeeping, and `pass_done` fires
     /// under the same lock every parallel chunk contends for.
     recording: Option<Mutex<Recording>>,
+    native_counts: bool,
 }
 
 impl Terminal {
     fn new(ui: Ui, json: bool) -> Terminal {
         Terminal {
             ui,
+            native_counts: false,
             recording: json.then(|| Mutex::new(Recording::default())),
         }
     }
@@ -115,7 +117,11 @@ impl Observer for Terminal {
                 stage,
                 name: name.to_string(),
                 input_gates: input.gates().len(),
-                output_gates: metrics.gates,
+                output_gates: if self.native_counts {
+                    result.gates().len()
+                } else {
+                    metrics.gates
+                },
                 seconds: elapsed.as_secs_f64(),
             })
         });
@@ -618,13 +624,7 @@ struct Parsed {
     seconds: f64,
 }
 
-/// Read and parse the input into a circuit, logging parse stats. Exits on
-/// error. Overwrites its own "Parsing..." line with "Parsed..." in place
-/// (see [`Ui::start_inline`]/[`Ui::finish_inline`]) once done; without a live
-/// terminal only the completed line is printed.
-/// With `metrics`, also report the circuit's gate metrics (for runs that
-/// convert to PBC with no gate-level pass, which report nothing else).
-fn read_circuit(ui: &Ui, path: &str, metrics: bool) -> Parsed {
+fn read_input(ui: &Ui, path: &str) -> (String, Option<u64>, Instant) {
     let stdin = path == STREAM_PATH;
     let label = if stdin { "<stdin>" } else { path };
     // A file's size is known before the read, so it can be shown while the
@@ -648,7 +648,18 @@ fn read_circuit(ui: &Ui, path: &str, metrics: bool) -> Parsed {
         fs::read_to_string(path).unwrap_or_else(|e| ui.abort(&format!("Error reading {path}: {e}")))
     };
     let bytes = known_size.or(Some(qasm.len() as u64));
-    let circuit = Circuit::from_qasm(&qasm)
+    (qasm, bytes, parse_start)
+}
+
+fn read_circuit(
+    ui: &Ui,
+    label: &str,
+    metrics: bool,
+    qasm: &str,
+    bytes: Option<u64>,
+    parse_start: Instant,
+) -> Parsed {
+    let circuit = Circuit::from_qasm(qasm)
         .unwrap_or_else(|e| ui.abort(&format!("Error parsing {label}: {e}")));
     let seconds = parse_start.elapsed().as_secs_f64();
     ui.finish_inline(&match bytes {
@@ -785,6 +796,79 @@ fn finish(
     prepared.pbc
 }
 
+fn run_program(
+    ui: Ui,
+    mut run: Run,
+    json: bool,
+    start: Instant,
+    source: &str,
+    parse_start: Instant,
+) {
+    if run.to_pbc || run.visualize_pbc.is_some() {
+        ui.abort("Error: PBC output and visualization are unavailable for OpenQASM 3 programs");
+    }
+    let program = tzap::qasm3::parse(source)
+        .unwrap_or_else(|e| ui.abort(&format!("Error parsing {}: {e}", run.input_path)));
+    let parse_seconds = parse_start.elapsed().as_secs_f64();
+    let regions = program.regions().len();
+    ui.finish_inline(&format!("  Parsed OpenQASM 3 in {parse_seconds:.3}s"));
+    ui.info(&format!(
+        "  {} · {} · {} (static counts)",
+        count(program.num_qubits(), "qubit"),
+        count(program.gate_count(), "native gate"),
+        count(regions, "gate region")
+    ));
+    run.resolve_parallel(program.gate_count());
+    // Avoid a separate progress display for every branch or loop.
+    let mut observer = Terminal::new(Ui::new(Verbosity::Quiet), json);
+    observer.native_counts = true;
+    let result = program
+        .optimize_with(&run.options, &observer)
+        .unwrap_or_else(|e| arg_error(e));
+    let report = result.report;
+    let (b, o) = (report.baseline, report.output);
+    ui.print_result(
+        b.gates,
+        o.gates,
+        b.two_qubit,
+        o.two_qubit,
+        b.depth,
+        o.depth,
+        b.t,
+        o.t,
+        b.rz,
+        o.rz,
+        start.elapsed().as_secs_f64(),
+    );
+    if report.numerical.certified_syntheses != 0 {
+        ui.note("Rotation synthesis bounds apply per gate execution only");
+    }
+    write_output(&ui, &run, Some(result.qasm));
+    if json {
+        let info = RunInfo {
+            input_path: (!run.reads_stdin()).then_some(run.input_path.as_str()),
+            input_bytes: Some(source.len() as u64),
+            input_qubits: program.num_qubits(),
+            input_gate_set: program.gate_set(),
+            parse_seconds,
+            output_path: run.output_path.as_deref(),
+            output_gate_set: result.gate_set.names().collect(),
+            seconds: start.elapsed().as_secs_f64(),
+            gate_opts_off: false,
+            output_is_pbc: false,
+            pbc_passes: &[],
+            pbc: None,
+            program_regions: Some(regions),
+        };
+        ui.write_stdout(&json::render(
+            &info,
+            &run.options,
+            &report,
+            &observer.take_recording(),
+        ));
+    }
+}
+
 fn main() {
     let start = Instant::now();
     let args: Vec<String> = env::args().collect();
@@ -806,7 +890,17 @@ fn main() {
         ui.reset()
     ));
     let bare_pbc = run.to_pbc && run.options.passes.as_ref().is_some_and(Vec::is_empty);
-    let parsed = read_circuit(&ui, &run.input_path, bare_pbc);
+    let (source, bytes, parse_start) = read_input(&ui, &run.input_path);
+    if tzap::qasm3::is_qasm3(&source) {
+        return run_program(ui, run, json, start, &source, parse_start);
+    }
+    let label = if run.reads_stdin() {
+        "<stdin>"
+    } else {
+        &run.input_path
+    };
+    let parsed = read_circuit(&ui, label, bare_pbc, &source, bytes, parse_start);
+    drop(source);
     // Said out loud only when the size decided it: a run nobody asked to
     // parallelize otherwise reaches the chunked progress box with no
     // explanation, and a slightly different gate count at the end.
@@ -917,6 +1011,7 @@ fn main() {
     if json {
         let info = RunInfo {
             input_path: (!run.reads_stdin()).then_some(run.input_path.as_str()),
+            program_regions: None,
             input_bytes: parsed.bytes,
             input_qubits: parsed.circuit.num_qubits,
             input_gate_set: parsed.circuit.gate_set(),
