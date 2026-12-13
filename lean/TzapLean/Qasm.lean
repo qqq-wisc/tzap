@@ -1,21 +1,11 @@
 import TzapLean.Circuit
 
 /-!
-# OpenQASM 2.0
+# Flat OpenQASM 2.0 adapter
 
-A port of `src/qasm.rs`: parser and serializer for the subset tzap reads — `h`, `x`, `z`, `s`,
-`sdg`, `t`, `tdg`, `cx`, `ccx`, `ccz`, `cz`, `measure`, `reset`, `qreg`, and `creg`. Classical
-conditionals (`if`), custom gate definitions (`gate`), and `include` files other than
-`qelib1.inc` (which is ignored) are not supported.
-
-**`rz` is rejected here**, with an error naming it, where Rust parses an angle expression into
-an `f64`. This port is exact — angles are rationals in units of `π` — and the pass that would
-consume an arbitrary `rz`, gridsynth, is not ported either, so accepting one would mean
-carrying a gate nothing downstream can lower. Rejecting it says so at the door rather than
-somewhere further in.
-
-Nothing here is verified. It is a front end: it turns bytes into a `RawCircuit`, and every
-theorem in this development is about what happens after that.
+For standalone checked circuits and the internal rational-π representation.
+The CLI uses the program frontend for full source files. A flat circuit
+cannot represent guards or barriers.
 -/
 
 namespace TzapLean
@@ -202,12 +192,29 @@ def candidates (first : Char) : List String :=
   | 'z' => ["z "]
   | _ => []
 
+/-- Exact rational multiples of π, including the writer's canonical form. -/
+def parsePi (source : String) : Option ℚ := do
+  let text := (trim source).replace " " ""
+  let [a,b] := text.splitOn "pi" | none
+  let factor ← match a with
+    | "" => some "1"
+    | "-" => some "-1"
+    | s => if s.endsWith "*" then some (s.dropEnd 1).toString else none
+  let scale ← if b.isEmpty then some 1 else
+    if b.startsWith "/" then (b.drop 1).toString.toNat? else none
+  let (num,den) ← match factor.splitOn "/" with
+    | [v] => some (v,1)
+    | [v,d] => d.toNat?.map fun x => (v,x)
+    | _ => none
+  guard (den * scale > 0)
+  let val ← num.toInt?
+  return (val : ℚ) / ((den * scale : Nat) : ℚ)
+
 /-- Handle one statement. -/
 def parseStatement (line : String) (st : St) (lineNum : Nat) : Except String St := do
   let first := line.front
   -- ignored statements
-  if line.startsWith "//" || line.startsWith "OPENQASM" || line.startsWith "include"
-      || line.startsWith "barrier" then
+  if line.startsWith "//" || line == "OPENQASM 2.0" || line == "include \"qelib1.inc\"" then
     return st
   let some (kw, rest) :=
       (candidates first).findSome? fun kw =>
@@ -258,9 +265,12 @@ def parseStatement (line : String) (st : St) (lineNum : Nat) : Except String St 
   | "t " => one .t "t"
   | "tdg " => one .tdg "tdg"
   | "rz(" =>
-      .error
-        s!"line {lineNum}: rz is not supported by this build — angles here are exact rationals \
-           in units of π, and Rz synthesis (gridsynth) is not ported"
+      match rest.splitOn ")" with
+      | [a, wire] => do
+        let some r := parsePi a | .error s!"line {lineNum}: expected a rational multiple of pi"
+        let q ← resolveSingle "rz" (trim wire) st.regs lineNum
+        return { st with revGates := .rz r q :: st.revGates, seenGate := true }
+      | _ => .error s!"line {lineNum}: malformed rz"
   | _ => .error s!"line {lineNum}: unsupported: {line}"
 
 /-- Read the statements of an OpenQASM 2.0 source into a circuit.
@@ -288,8 +298,7 @@ The parser checks each operand against its register's size, but nothing checks t
 multi-qubit gate's operands are *distinct*: `cx q[0],q[0]` parses. That circuit cannot be
 packaged as the `Circuit` input a pass requires. The restriction is not idle —
 `cnot q q` denotes `b ↦ b[q := 0]`, which is idempotent rather than
-self-inverse, so `CancelGates` deleting a pair of them is a genuinely unsound rewrite. (The
-Rust front end has the same gap; there it is a latent bug rather than a broken proof.)
+self-inverse, so `CancelGates` deleting a pair of them is a genuinely unsound rewrite.
 
 So the front end rejects such a circuit rather than passing it on, and `parse_wf` below
 turns that check into the proof used to construct a checked circuit. The range check comes
@@ -381,7 +390,7 @@ def gateLine : Gate → String
   | .z q => s!"z q[{q}];"
   | .t q => s!"t q[{q}];"
   | .tdg q => s!"tdg q[{q}];"
-  | .rz θ q => s!"rz({θ}*pi) q[{q}];"
+  | .rz θ q => s!"rz({θ.num}/{θ.den}*pi) q[{q}];"
   | .cnot c t => s!"cx q[{c}],q[{t}];"
   | .cz c t => s!"cz q[{c}],q[{t}];"
   | .ccx a b t => s!"ccx q[{a}],q[{b}],q[{t}];"
@@ -397,8 +406,7 @@ def serialize (c : RawCircuit) : String :=
   c.gates.foldl (fun acc g => acc ++ gateLine g ++ "\n") header
 
 /-- Serialize only when the parser confirms that the emitted text reconstructs the same
-circuit.  This executable check makes the output boundary fail closed, including for syntax
-such as `rz` that this build can print but intentionally cannot parse. -/
+circuit. -/
 def serializeChecked (c : RawCircuit) : Except String String :=
   let source := serialize c
   match parse source with

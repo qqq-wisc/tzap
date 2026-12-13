@@ -11,6 +11,15 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "antlr4-python3-runtime"
+version = "4.13.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/33/5f/2cdf6f7aca3b20d3f316e9f505292e1f256a32089bd702034c29ebde6242/antlr4_python3_runtime-4.13.2.tar.gz", hash = "sha256:909b647e1d2fc2b70180ac586df3933e38919c85f98ccc656a96cd3f25ef3916", size = 117467, upload-time = "2024-08-03T19:00:12.757Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/89/03/a851e84fcbb85214dc637b6378121ef9a0dd61b4c65264675d8a5c9b1ae7/antlr4_python3_runtime-4.13.2-py3-none-any.whl", hash = "sha256:fe3835eb8d33daece0e799090eda89719dbccee7aa39ef94eed3818cafa5a7e8", size = 144462, upload-time = "2024-08-03T19:00:11.134Z" },
+]
+
+[[package]]
 name = "appdirs"
 version = "1.4.4"
 source = { registry = "https://pypi.org/simple" }
@@ -745,6 +754,20 @@ wheels = [
 ]
 
 [[package]]
+name = "openqasm3"
+version = "1.0.2"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ea/6c/8e6212d96e1e7987aa9d84e37f7795120512d5bb063c16c22d878371c02a/openqasm3-1.0.2.tar.gz", hash = "sha256:7eb62cc897a6e8edac71d6c5d41384f028b6526904ae2f3f71f5bffb7c55df14", size = 548501, upload-time = "2026-11-11T16:44:59.129Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/cd/dc/a68f5266f933e4cc42c5eab5bd96155e38b2ace336934c486ab2a58230d8/openqasm3-1.0.2-py3-none-any.whl", hash = "sha256:e5fa81d67279bb17808bd4825c81b2a18a90f27a60e577c6cebb4f23b602b7e7", size = 551825, upload-time = "2026-11-11T16:44:57.564Z" },
+]
+
+[package.optional-dependencies]
+parser = [
+    { name = "antlr4-python3-runtime" },
+]
+
+[[package]]
 name = "packaging"
 version = "26.2"
 source = { registry = "https://pypi.org/simple" }
@@ -957,6 +980,19 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/48/e0/50a5e3518c1da8fbd4dd2f4a915e919613b389a44d97b1bc71bde5835432/qiskit-2.5.1-cp310-abi3-manylinux_2_28_s390x.whl", hash = "sha256:7a10203bf4e058e104188f3e0ed333c8974e3c2298bfcc2d3f87da2c5530e034", size = 9446636, upload-time = "2026-07-23T19:21:42.009Z" },
     { url = "https://files.pythonhosted.org/packages/a7/d7/bca6581752d00bc9615e54ad246baff0946c62db232b5eb4b93a170e8327/qiskit-2.5.1-cp310-abi3-manylinux_2_28_x86_64.whl", hash = "sha256:c1a0cee82eb8e008fad6c79d568fbb52f05db4952f6d61c0542dc50f9c06c53c", size = 9711786, upload-time = "2026-07-23T18:39:17.94Z" },
     { url = "https://files.pythonhosted.org/packages/98/17/88644857596749eeca472634a8b1e646a743541ea7d1160ba55d5fdb66d7/qiskit-2.5.1-cp310-abi3-win_amd64.whl", hash = "sha256:08b861f35cf0c1731853e58ed1b2b7741f9f4a8522cd39d1da3b64b9cb5e3a06", size = 9440092, upload-time = "2026-07-23T18:39:21.05Z" },
+]
+
+[[package]]
+name = "qiskit-qasm3-import"
+version = "0.6.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "openqasm3", extra = ["parser"] },
+    { name = "qiskit" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/ea/e4/0229893ae295763a9273e47a7b1a8f10599ee49c2963750440d56a4b0023/qiskit_qasm3_import-0.6.0.tar.gz", hash = "sha256:6b763ee58538b33eaf5aaa8126b687f3c03f26c4d28e6a4f04f9be24a6b184ff", size = 37141, upload-time = "2025-06-10T16:34:11.287Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/3e/7e/b8bbfbf1acfe0b40872727ef4741b54794beb65da34c4c327dc31a73d35d/qiskit_qasm3_import-0.6.0-py3-none-any.whl", hash = "sha256:2109b65a6859bec4a51e7b61bd525365f298f67f19b3952bf602423c6d21d697", size = 29490, upload-time = "2025-06-10T16:34:10.035Z" },
 ]
 
 [[package]]
@@ -1363,7 +1399,9 @@ qcec = [
 ]
 test = [
     { name = "mpmath" },
+    { name = "openqasm3", extra = ["parser"] },
     { name = "pytest" },
+    { name = "qiskit-qasm3-import" },
 ]
 
 [package.dev-dependencies]
@@ -1376,10 +1414,12 @@ dev = [
 requires-dist = [
     { name = "mpmath", marker = "extra == 'test'", specifier = ">=1.3,<2" },
     { name = "mqt-qcec", marker = "extra == 'qcec'", specifier = ">=3" },
+    { name = "openqasm3", extras = ["parser"], marker = "extra == 'test'", specifier = ">=1.0.1,<2" },
     { name = "pennylane", specifier = ">=0.40" },
     { name = "pytest", marker = "extra == 'qcec'", specifier = ">=7" },
     { name = "pytest", marker = "extra == 'test'", specifier = ">=7" },
     { name = "qiskit", specifier = ">=1.0" },
+    { name = "qiskit-qasm3-import", marker = "extra == 'test'", specifier = ">=0.5,<0.7" },
 ]
 provides-extras = ["qcec", "test"]
 

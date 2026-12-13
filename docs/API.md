@@ -81,7 +81,7 @@ Each optimization pipeline owns an arithmetic context; parallel workers own
 independent contexts. `Pass::run_with_state` accepts a `PassState` for shared
 interning and configurable `Limits`. Values survive that context's destruction.
 
-### QASM I/O
+### OpenQASM 2 circuit I/O
 
 QASM decimal literals and expressions are exact: `0.1+0.2` means `3/10`.
 `sin`, `cos`, `tan`, `exp`, `ln`, `sqrt`, and integer powers remain symbolic.
@@ -144,8 +144,159 @@ statements are not capped. Checks and fallible
 reservation happen before implicit expansion. Angles use exact symbolic
 arithmetic; parameter binding does not reduce angles modulo a period. The parser
 rejects recursion, forward references, conflicting names, nonunitary bodies,
-barriers inside bodies, and unsupported includes or expressions. Errors contain
+barriers, classical guards, opaque calls and unsupported includes or expressions. Errors contain
 statement line numbers and a bounded call trace for parameter evaluation failures.
+
+## OpenQASM 2.0 programs
+
+Use `qasm::parse_program` for classical equality guards, opaque declarations,
+barriers, calls to `cu3` and interleaved declarations. The program parser
+groups unguarded measurements with the surrounding gates. A guarded
+measurement stays intact because evaluating the guard again after writing
+one bit could change the result. Adjacent guarded gates must have the same
+guard to share a region. Barriers and opaque calls separate regions.
+For trusted imports, call `qasm::resolve_includes(source, directories)` first.
+
+```rust
+use tzap::{qasm, optimize::{Level, Options}};
+
+let src = r#"OPENQASM 2.0;
+include "qelib1.inc";
+qreg q[1];
+creg c[1];
+measure q -> c;
+if(c==1) x q;
+if(c==1) x q;
+barrier q;"#;
+let program = qasm::parse_program(src).unwrap();
+let out = program.optimize(&Options { level: Level::O3, ..Default::default() }).unwrap();
+assert!(out.qasm.contains("measure q -> c;"));
+assert!(!out.qasm.contains("if("));
+assert!(out.qasm.contains("barrier q;"));
+```
+
+Both versions use `tzap::program::Program` and `tzap::program::Output`.
+For compatible 2.0 input, the CLI and Python use the flat circuit path.
+When a measurement uses a nonstandard classical register layout, they
+use the program writer to preserve register names and sizes. PBC conversion
+continues to use the flat reader.
+
+## OpenQASM 3 programs
+
+Use `tzap::qasm3` for OpenQASM 3.0 and 3.1.
+
+```rust
+use tzap::{qasm3, optimize::{Level, Options}};
+
+let source = r#"OPENQASM 3.1;
+include "stdgates.inc";
+qubit[2] q;
+t q[0];
+bit b = measure q[0];
+tdg q[0];
+switch (int(b)) {
+    case 0 { h q[1]; h q[1]; }
+    default { t q[1]; t q[1]; }
+}
+"#;
+let program = qasm3::parse(source)?;
+assert_eq!(program.regions().len(), 3); // measured block and two switch arms
+let output = program.optimize(&Options { level: Level::O1, ..Default::default() })?;
+assert!(output.qasm.contains("s q[1];"));
+assert_eq!(output.report.output.gates, 2); // measurement and S
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+The frontend follows the [3.1 grammar](https://openqasm.com/versions/3.1/grammar/index.html).
+`OPENQASM 3;` and `OPENQASM 3.0;` select 3.0. Switch statements and standalone
+scopes require 3.1. Without a header, `qasm3::parse` defaults to 3.1. The CLI
+and Python detect distinctive 3.x syntax and default to 2.0 for ambiguous
+legacy inputs. If a rewrite removes the last distinctive 3.x syntax,
+tzap adds a 3.1 header to prevent a second run from selecting 2.0.
+Include the version for reliable dispatch.
+
+### What gets optimized
+
+`Program::source` borrows the original text. Each `Program::regions` circuit
+numbers qubits and writable classical bits locally. `Program::optimize` and `optimize_with`
+map results back to source operands and preserve the rest of the program.
+They visit branch arms, loop bodies, nested scopes, and eligible `def` bodies
+independently. They never unroll a loop or move gates across a control-flow
+edge. A replacement for an unbraced conditional or loop body stays inside
+that body even if the replacement contains zero or several gates.
+
+- The [standard library](https://openqasm.com/versions/3.1/language/standard_library.html)
+  uses native circuit gates. The frontend resolves broadcasts, constant
+  slices and aliases, physical labels, and simple loop indices. It splits
+  runs when subscripts may alias. Supported modifiers include inverses,
+  bounded integer powers, and controls with known native equivalents.
+  A native CCZ can be emitted as `ctrl(2) @ z`.
+- A resolved measurement enters the region as one `Gate::measure` per qubit.
+  Repeated writes to the same bit and aliases of that bit use the same slot.
+  A discarded result gets a private slot. The writer checks the ordered
+  qubit and bit pairs and retains the original measurement statement,
+  including a register broadcast. It keeps the original region if a rewrite
+  splits a broadcast. For example, `t q; b = measure q; tdg q;` can reduce to
+  `b = measure q;`. A pair of X rotations cannot cancel across that measurement.
+- Feedback, other classical operations, resets, barriers, pragmas, annotations,
+  and unresolved calls end a run. A validated fixed gate on up to three
+  qubits can enter as `Gate::Custom`. SuperOpt checks the exact matrix.
+  The default synthesis basis can reuse these calls as replacements.
+  Use `qasm3::parse_with_options(source, true)` to expand eligible calls
+  before the passes. A modified custom call stays intact.
+  Internal gates take precedence on a name conflict. Check `Program::warnings()`
+  for the names and lines of ignored definitions.
+  Timed statements, boxes, calibration bodies, and calibrated gate names
+  are preserved. Subroutines stay intact when the source uses `durationof`
+  or a box with a specified duration.
+- The frontend provides `stdgates.inc`. For trusted external files, call
+  `qasm3::resolve_includes(source, directories)` and pass the returned text
+  to the parser. This step expands nested includes in source order.
+  The CLI searches relative to the input and accepts repeatable `-I` paths.
+  Python string input requires `include_paths` for external files.
+  A missing file or a cycle stops the run before optimization.
+- This is a source optimizer. It checks syntax and resolved gate operands
+  but leaves general classical type checking, external linking, and scheduling
+  to the target compiler. Decomposition applies only to eligible regions.
+  PBC conversion and visualization reject OpenQASM 3 input.
+
+### Parameters and reporting
+
+For eligible logical gate parameters, tzap treats decimal literals and
+multiples of pi as exact mathematical values. Integer division truncates
+toward zero. The evaluator checks the width of integer constants and leaves
+uncertain promotions and overflow in the source. For classical constants of
+type `float[32]` or `float[64]`, it checks for rounding before substitution.
+It assumes binary64 for an unsized `float`.
+Explicit `angle[n]` constants can enter a pass when representable exactly
+as ticks, with modular addition and truncating division. Runtime `angle` and
+`float` names can enter P and axis rotations as symbols. Both phase passes
+can cancel opposite angles. The writer checks widths and avoids introducing
+floating-point arithmetic that can round. Casts, calls, and unsupported
+arithmetic stay in source. This model does
+not simulate target-specific floating-point or gate-binding rounding.
+
+Before using a floating-point gate argument, tzap compares its exact value
+with binary64 evaluation in source order. The allowed difference is one
+binary64 spacing at a full turn (2⁻⁵⁰ radians). If the bound exceeds that
+limit, the gate stays in the source. The writer applies the same check to
+emitted parameters and keeps the input region on failure. This check is
+per parameter and provides no bound on accumulated program error.
+
+Rotation synthesis bounds apply per gate execution. A loop can repeat a
+synthesized gate arbitrarily often, so no program-wide bound is reported.
+
+Register widths must be compile-time constants. If tzap cannot evaluate a
+width, operations on that register stay in the source. In this case
+`Program::has_unresolved_widths()` returns true, `Program::num_qubits()`
+counts only resolved qubits, and the CLI reports `null` for `input.qubits`
+in JSON.
+
+Counts are static. They sum the native operations in each region once,
+plus resolved measurements and resets outside those regions. Opaque statements do not contribute
+to those counts. Depth sums local depths and does not estimate scheduled
+latency. The CLI's JSON report adds `openqasm3.regions` and
+`openqasm3.metrics`. Python's `optimize_qasm` returns the same static metrics.
 
 ## Optimizing
 
@@ -287,7 +438,7 @@ A custom pass only needs to supply `name` and `run`.
 | `CancelGates` | `tzap::cancel` | Removes adjacent self-inverse gate pairs (HH, XX, etc.) |
 | `SuperOpt` | `tzap::super_opt` | Replaces small windows using its shared MURM |
 | `PhaseFoldRand` | `tzap::phase_fold_rand` | Merges T/Rz gates across the circuit via randomized parity tracking |
-| `PhaseFoldPauli` | `tzap::phase_fold_pauli` | Merges T/Rz rotations across Clifford gates using exact axis and commutation checks; CCX/CCZ block the folds they anticommute with, measurements and resets are barriers |
+| `PhaseFoldPauli` | `tzap::phase_fold_pauli` | Merges T/Rz rotations across Clifford gates using exact axis and commutation checks; a measurement allows axes that commute with Z on its qubit, and a reset allows axes that act trivially on its qubit |
 | `CnotMin` | `tzap::cnot_min` | Re-synthesizes CNOT-dihedral blocks to cut two-qubit gates |
 
 Every optimization level runs `PhaseFoldPauli` right after `PhaseFoldRand`:

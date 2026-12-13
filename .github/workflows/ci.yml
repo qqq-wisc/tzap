@@ -39,6 +39,26 @@ jobs:
         with:
           enable-cache: true
       - run: cargo test
+      # Test the published grammar fixtures and example programs. Only
+      # this job needs external checkouts. The tests read these as data.
+      - uses: actions/checkout@v6
+        with:
+          repository: openqasm/openqasm
+          ref: e8abf2ccd7876ec92108035591a5176553d24c99  # 2.0
+          path: target/openqasm-20
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: openqasm/openqasm
+          ref: 51c36946c687c8b17000962f6ce735ca1d1c9b3b  # spec/v3.0.0
+          path: target/openqasm-30
+          persist-credentials: false
+      - uses: actions/checkout@v6
+        with:
+          repository: openqasm/openqasm
+          ref: c717508162a0eac892fa32134716fe77a284e835  # spec/v3.1.0
+          path: target/openqasm-31
+          persist-credentials: false
       # Extended PBC fuzzers default to hundreds of cases for manual runs.
       # Sample each width once in CI so the exact mid-circuit channel checks
       # fit the job limit; also bound the numerical stress fuzzer's case count.
@@ -46,6 +66,9 @@ jobs:
         env:
           PBC_FUZZ_CASES: "4"
           NUMERICAL_FUZZ_CASES: "128"
+          TZAP_OPENQASM_20: target/openqasm-20
+          TZAP_OPENQASM_30: target/openqasm-30
+          TZAP_OPENQASM_31: target/openqasm-31
         run: cargo test --release -- --ignored
 
   # The release wheel matrix covers Windows and macOS, but nothing else in CI

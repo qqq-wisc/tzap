@@ -13,7 +13,7 @@
 
 [**Installation**](#installation) · [**Using tzap**](#running-tzap) &nbsp;**|**&nbsp;  [Qiskit integration](https://github.com/qqq-wisc/tzap/blob/main/docs/qiskit.md) · [PennyLane integration](https://github.com/qqq-wisc/tzap/blob/main/docs/pennylane.md)
 
-A super fast, Rust-based optimizer for large Clifford+T/Rz circuits, with
+A super fast, Rust-based optimizer for quantum circuits, with
 optional conversion to optimized Pauli-based computation (PBC) circuits.
 - tzap is state-of-the-art in *speed*, *scalability*, and *gate-count reduction*.
 - tzap **minimizes T-count** with a new linear-time phase folding algorithm, based on [this paper](https://arxiv.org/abs/2605.13929).
@@ -136,12 +136,7 @@ See the [PBC guide](docs/pbc.md) for the format, options, and examples.
 
 ## Circuit support
 
-tzap supports a subset of OpenQASM 2.0:
-
-- **Gates:** `h`, `x`, `z`, `s`, `sdg`, `t`, `tdg`, `p` (`u1`), `y`, `sx`, `rx`, `ry`, `rz`, `swap`, `cx`, `cy`, `ch`, `cp` (`cu1`), `crx`, `cry`, `crz`, `cswap`, `ccx`, `ccz`, `cz`, `U`, `CX`, `u2`, `u3`, `id`, `measure`, `reset`
-- **Declarations:** `qreg`, `creg`
-- **Custom gates:** custom gate definitions are supported and inlined before optimization
-- **Not supported:** classical conditionals (`if`), `opaque`, barriers inside definitions, and includes besides `qelib1.inc`. Top-level barriers are ignored.
+tzap supports OpenQASM 2 and 3.
 
 ## Correctness
 

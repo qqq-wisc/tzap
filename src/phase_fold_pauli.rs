@@ -220,6 +220,7 @@ fn may_fold(circuit: &Circuit, labels: &[(u128, u128)]) -> bool {
             | Gate::cry { .. }
             | Gate::crz { .. }
             | Gate::ch { .. }
+            | Gate::Custom(_)
             | Gate::cswap { .. } => seen.clear(),
             _ => sketch.apply(gate),
         }
@@ -315,6 +316,7 @@ impl<'a> Folder<'a> {
             | Gate::cry { .. }
             | Gate::crz { .. }
             | Gate::ch { .. }
+            | Gate::Custom(_)
             | Gate::cswap { .. } => {
                 // Start a new segment. The retained frame is merely a common
                 // change of Pauli basis for axes within that segment; no

@@ -47,3 +47,10 @@ import TzapLean.Optimize
 import TzapLean.Cli
 import TzapLean.SuperOptTests
 import TzapLean.QasmTests
+import TzapLean.PauliAlgebra
+import TzapLean.PhaseFoldPauli
+import TzapLean.Program
+import TzapLean.ProgramPass
+import TzapLean.RegionCodec
+import TzapLean.ProgramIO
+import TzapLean.ProgramTests

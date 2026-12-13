@@ -318,6 +318,7 @@ impl Chunk {
             | Gate::cry { .. }
             | Gate::crz { .. }
             | Gate::ch { .. }
+            | Gate::Custom(_)
             | Gate::cswap { .. }
             | Gate::ccx { .. }
             | Gate::ccz { .. }

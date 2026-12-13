@@ -153,6 +153,13 @@ fn gate_matrix(n: usize, gate: &Gate, index: usize) -> Result<Matrix, Error> {
     let zero = Scalar::zero();
     let one = Scalar::integer(1);
     Ok(match *gate {
+        Gate::Custom(ref c) => {
+            let mut m = Matrix::identity(1 << n);
+            for g in c.expand() {
+                m = gate_matrix(n, &g, index)?.mul(&m);
+            }
+            m
+        }
         Gate::x(q) => pauli(n, q, Pauli::X),
         Gate::y(q) => pauli(n, q, Pauli::Y),
         Gate::cy { control, target } | Gate::ch { control, target } => {

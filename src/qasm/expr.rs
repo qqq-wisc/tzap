@@ -31,6 +31,7 @@ fn scalar(
         parser.context.clear_interner();
         result = action(&mut parser.context);
     }
+    parser.unproved = matches!(result, Err(AngleError::DomainUnproved));
     result.map_err(|e| e.to_string())
 }
 fn binary(parser: &mut AngleParser, op: &Op, a: &Angle, b: &Angle) -> Result<Angle, String> {
@@ -60,14 +61,20 @@ impl Expr {
         line: usize,
     ) -> Result<Self, String> {
         // Only top-level actuals use the SDK's binary64 literal policy.
-        let Some(parameters) = parameters else {
+        let parameters = if angles.program {
+            // Validate the entire expression first. Defer evaluation to
+            // the call site so an unproved domain can fence just that call.
+            parameters.unwrap_or_default()
+        } else if let Some(parameters) = parameters {
+            parameters
+        } else {
             return Ok(Self {
                 code: Vec::new(),
                 constant: Some(parse_angle_with(angles, source, line)?),
             });
         };
         // A body without formals still contains mathematical expressions.
-        if parameters.is_empty() {
+        if !angles.program && parameters.is_empty() {
             return Ok(Self {
                 code: Vec::new(),
                 constant: Some(parse_math_angle_with(angles, source, line)?),
@@ -158,6 +165,16 @@ impl Parser<'_, '_> {
         }
         self.source.as_bytes().get(self.pos).copied()
     }
+    // A failed proof does not make a source expression invalid. Keep
+    // checking the rest of the expression, including constant subtrees.
+    fn fold(&mut self, result: Result<Option<Angle>, String>) -> Result<Option<Angle>, String> {
+        if result.is_err() && self.angles.program && self.angles.unproved {
+            self.angles.unproved = false;
+            Ok(None)
+        } else {
+            result
+        }
+    }
     fn expression(&mut self, binding: u8, depth: usize) -> Result<Option<Angle>, String> {
         if depth >= self.max_depth {
             return Err("expression nesting limit exceeded".into());
@@ -168,7 +185,8 @@ impl Parser<'_, '_> {
                 let value = self
                     .expression(5, depth + 1)?
                     .map(|a| scalar(self.angles, |ctx| ctx.neg(&a)))
-                    .transpose()?;
+                    .transpose();
+                let value = self.fold(value)?;
                 self.code.push(Op::Neg);
                 value
             }
@@ -237,7 +255,8 @@ impl Parser<'_, '_> {
                     self.pos += 1;
                     let value = value
                         .map(|a| scalar(self.angles, |ctx| ctx.function(fun, &a)))
-                        .transpose()?;
+                        .transpose();
+                    let value = self.fold(value)?;
                     self.code.push(Op::Function(fun));
                     value
                 }
@@ -262,7 +281,10 @@ impl Parser<'_, '_> {
                 return Err("angle expression must be finite: division by zero".into());
             }
             value = match (value, rhs) {
-                (Some(a), Some(b)) => Some(binary(self.angles, &op, &a, &b)?),
+                (Some(a), Some(b)) => {
+                    let result = binary(self.angles, &op, &a, &b).map(Some);
+                    self.fold(result)?
+                }
                 _ => None,
             };
             self.code.push(op);

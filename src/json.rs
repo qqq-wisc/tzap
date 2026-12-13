@@ -162,10 +162,11 @@ impl Recording {
 /// What the CLI knows about a run that the optimizer doesn't: where the
 /// circuit came from and where it went.
 pub(crate) struct RunInfo<'a> {
+    pub(crate) program_regions: Option<(u8, usize)>,
     /// The input as named on the command line, or `None` for stdin.
     pub(crate) input_path: Option<&'a str>,
     pub(crate) input_bytes: Option<u64>,
-    pub(crate) input_qubits: usize,
+    pub(crate) input_qubits: Option<usize>,
     pub(crate) input_gate_set: GateSet,
     pub(crate) parse_seconds: f64,
     /// The output destination as named on the command line: a path, `"-"`
@@ -352,7 +353,7 @@ pub(crate) fn render(
     report: &Report,
     recording: &Recording,
 ) -> String {
-    Value::Object(vec![
+    let mut fields = vec![
         ("tzap", Value::str(env!("CARGO_PKG_VERSION"))),
         (
             "input",
@@ -363,7 +364,7 @@ pub(crate) fn render(
                     "bytes",
                     Value::some(run.input_bytes, |bytes| Value::Int(bytes as usize)),
                 ),
-                ("qubits", Value::Int(run.input_qubits)),
+                ("qubits", Value::some(run.input_qubits, Value::Int)),
                 ("gate_set", gate_set_value(run.input_gate_set)),
                 ("parse_seconds", Value::Float(run.parse_seconds)),
             ]),
@@ -432,7 +433,11 @@ pub(crate) fn render(
                 ),
                 (
                     "synthesis_error_scope",
-                    Value::str("accepted_angle_per_input_gate; summed_bound_covers_synthesis_only"),
+                    Value::str(if run.program_regions.is_some() {
+                        "accepted_angle_per_gate_execution"
+                    } else {
+                        "accepted_angle_per_input_gate; summed_bound_covers_synthesis_only"
+                    }),
                 ),
             ]),
         ),
@@ -554,8 +559,17 @@ pub(crate) fn render(
         // `--visualize-pbc`). `metrics` describes the gate circuit before
         // conversion.
         ("pbc", Value::some(run.pbc, pbc_value)),
-    ])
-    .document()
+    ];
+    if let Some((major, n)) = run.program_regions {
+        fields.push((
+            if major == 2 { "openqasm2" } else { "openqasm3" },
+            Value::Object(vec![
+                ("regions", Value::Int(n)),
+                ("metrics", Value::str("static_native")),
+            ]),
+        ));
+    }
+    Value::Object(fields).document()
 }
 
 /// Render the `--cache-info` listing as JSON.

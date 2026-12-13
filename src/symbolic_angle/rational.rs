@@ -480,7 +480,20 @@ impl fmt::Display for Rational {
                 denominator,
             } => write!(f, "({numerator}/{denominator})"),
             Representation::Big(value) if value.is_integer() => write!(f, "{}", value.numer()),
-            Representation::Big(value) => write!(f, "({}/{})", value.numer(), value.denom()),
+            Representation::Big(value) => {
+                // A finite ratio can otherwise become inf/inf in a reader
+                // that uses binary64 literals. Scale both tokens by the
+                // same decimal exponent, preserving their exact quotient.
+                if value.numer().bits().max(value.denom().bits()) > 1023 {
+                    let n = value.numer().to_string();
+                    let d = value.denom().to_string();
+                    let shift = n.len().max(d.len()).saturating_sub(300);
+                    if shift <= n.len().min(d.len()) + 300 {
+                        return write!(f, "({n}.0e-{shift}/{d}.0e-{shift})");
+                    }
+                }
+                write!(f, "({}/{})", value.numer(), value.denom())
+            }
         }
     }
 }

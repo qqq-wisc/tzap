@@ -1,3 +1,4 @@
+import TzapLean.PhaseFoldPauli
 import TzapLean.RandPass
 import TzapLean.CnotMinProof
 import TzapLean.SuperOptProof
@@ -40,6 +41,13 @@ def deterministicRand (p : Pass)
       ext s; simp only [Set.mem_ofPred_eq, Set.mem_empty_iff_false, iff_false, not_not]
       exact p.correct c
     rw [this]; simp
+
+/-- Exact signed Pauli transport has zero failure probability. -/
+def PhaseFoldPauliR : RandPass := deterministicRand PhaseFoldPauli
+  Pauli.structural Pauli.flags
+
+@[simp] theorem PhaseFoldPauliR_error (c : Circuit n m) :
+    PhaseFoldPauliR.error c = 0 := rfl
 
 /-- `CancelGates` as a zero-error randomized pass. -/
 def CancelGatesR : RandPass := deterministicRand CancelGates

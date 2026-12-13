@@ -688,6 +688,7 @@ fn commutes_past_cnot(g: &Gate, c: Qubit, t: Qubit) -> bool {
         | Gate::cry { .. }
         | Gate::crz { .. }
         | Gate::ch { .. }
+        | Gate::Custom(_)
         | Gate::cswap { .. } => {
             let (n, qs) = qubit_operands(g);
             qs[..n].iter().all(|&q| q != c && q != t)
@@ -727,6 +728,7 @@ fn commutes_past_cz(g: &Gate, a: Qubit, b: Qubit) -> bool {
         | Gate::cry { .. }
         | Gate::crz { .. }
         | Gate::ch { .. }
+        | Gate::Custom(_)
         | Gate::cswap { .. } => {
             let (n, qs) = qubit_operands(g);
             qs[..n].iter().all(|&q| q != a && q != b)
@@ -772,6 +774,7 @@ fn commutes_past_ccx(g: &Gate, a: Qubit, b: Qubit, t: Qubit) -> bool {
         | Gate::cry { .. }
         | Gate::crz { .. }
         | Gate::ch { .. }
+        | Gate::Custom(_)
         | Gate::cswap { .. } => {
             let (n, qs) = qubit_operands(g);
             qs[..n].iter().all(|&q| !touched(q))
@@ -807,6 +810,7 @@ fn commutes_past_ccz(g: &Gate, a: Qubit, b: Qubit, c: Qubit) -> bool {
         | Gate::cry { .. }
         | Gate::crz { .. }
         | Gate::ch { .. }
+        | Gate::Custom(_)
         | Gate::cswap { .. } => {
             let (n, qs) = qubit_operands(g);
             qs[..n].iter().all(|&q| !touched(q))

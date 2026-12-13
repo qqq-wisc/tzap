@@ -10,7 +10,7 @@ use std::collections::HashMap;
 pub(super) type Values = SmallVec<[Angle; 3]>;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Native {
+pub(crate) enum Native {
     H,
     X,
     Z,
@@ -91,7 +91,7 @@ impl Native {
             _ => (0, 1),
         }
     }
-    fn emitted(self) -> usize {
+    pub(crate) fn emitted(self) -> usize {
         match self {
             Self::Id => 0,
             Self::U | Self::U2 => 3,
@@ -215,16 +215,80 @@ pub(super) struct Definition {
     pub body: Vec<BodyCall>,
     pub line: usize,
     pub cost: Cost,
+    fenced: bool,
 }
 
 #[derive(Default)]
 pub(super) struct Registry {
     pub definitions: Vec<Definition>,
+    pub library: bool,
     /// Every defined name. A definition shadows a definable native shortcut.
     names: HashMap<String, Callable>,
 }
 
 impl Registry {
+    pub fn fenced(&self, callee: Callable) -> bool {
+        matches!(callee, Callable::Custom(i) if self.definitions[i].fenced)
+    }
+
+    // The original OpenQASM 2.0 qelib1.inc. In particular, extensions
+    // like swap and sx can be defined by the input program itself.
+    fn reserved(&self, name: &str) -> bool {
+        self.library
+            && matches!(
+                name,
+                "u3" | "u2"
+                    | "u1"
+                    | "cx"
+                    | "id"
+                    | "x"
+                    | "y"
+                    | "z"
+                    | "h"
+                    | "s"
+                    | "sdg"
+                    | "t"
+                    | "tdg"
+                    | "rx"
+                    | "ry"
+                    | "rz"
+                    | "cz"
+                    | "cy"
+                    | "ch"
+                    | "ccx"
+                    | "crz"
+                    | "cu1"
+                    | "cu3"
+            )
+    }
+    pub fn import_library(
+        &mut self,
+        line: usize,
+        evaluation: Evaluation<'_>,
+    ) -> Result<(), String> {
+        if evaluation.angles.program {
+            // Dialects disagree about the phase of the controlled U.
+            // Keep this call intact, including in wrapper definitions.
+            self.define(
+                "cu3(theta,phi,lambda) c,t",
+                line,
+                None,
+                &[],
+                &[],
+                evaluation,
+            )?;
+            self.library = true;
+            if let Some(name) = self
+                .names
+                .keys()
+                .find(|n| n.as_str() != "cu3" && self.reserved(n))
+            {
+                return Err(format!("line {line}: conflicting gate name '{name}'"));
+            }
+        }
+        Ok(())
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.names.contains_key(name)
     }
@@ -259,7 +323,7 @@ impl Registry {
         &mut self,
         header: &str,
         line: usize,
-        scanner: &mut Scanner<'_>,
+        mut scanner: Option<&mut Scanner<'_>>,
         registers: &[(String, usize, usize)],
         cregisters: &[(String, usize, usize)],
         evaluation: Evaluation<'_>,
@@ -270,8 +334,11 @@ impl Registry {
             return Err(format!("line {line}: invalid gate name '{name}'"));
         }
         let native = Native::lookup(name);
-        if native.is_some_and(|native| !native.definable())
-            || self.contains(name)
+        if (if angles.program {
+            self.reserved(name)
+        } else {
+            native.is_some_and(|native| !native.definable())
+        }) || self.contains(name)
             || registers
                 .iter()
                 .chain(cregisters)
@@ -301,7 +368,8 @@ impl Registry {
                 .saturating_add(qubits.len()),
             depth: 1,
         };
-        loop {
+        let mut fenced = scanner.is_none();
+        while let Some(scanner) = scanner.as_deref_mut() {
             let statement = scanner
                 .next()?
                 .ok_or_else(|| format!("line {line}: gate '{name}' missing closing '}}'"))?;
@@ -319,6 +387,18 @@ impl Registry {
                 continue;
             }
             let (callee_name, params, operands) = call_parts(text, statement.line)?;
+            if callee_name == "barrier" && angles.program && params.is_none() {
+                if operands.is_empty()
+                    || comma_list(operands).any(|q| !qubits.iter().any(|n| n == q))
+                {
+                    return Err(format!(
+                        "line {}: invalid barrier operands in gate '{name}'",
+                        statement.line
+                    ));
+                }
+                fenced = true;
+                continue;
+            }
             if callee_name == name {
                 return Err(format!(
                     "line {}: recursive gate call '{name}'",
@@ -363,6 +443,7 @@ impl Registry {
                 statement.line,
             )?;
             distinct(&args, callee_name, statement.line)?;
+            fenced |= self.fenced(callee);
             let nested = self.cost(callee);
             cost.gates = cost.gates.saturating_add(nested.gates);
             cost.work = cost.work.saturating_add(nested.work);
@@ -382,6 +463,7 @@ impl Registry {
         if let Some(native @ Native::Ccz) = native
             && parameters.is_empty()
             && qubits.len() == 3
+            && !fenced
             && is_ccz(&body)
         {
             self.names.insert(name.to_owned(), Callable::Native(native));
@@ -396,6 +478,7 @@ impl Registry {
             body,
             line,
             cost,
+            fenced,
         });
         Ok(())
     }
@@ -557,13 +640,21 @@ pub(super) fn evaluate(
     line: usize,
     angles: &mut AngleParser,
 ) -> Result<Values, String> {
-    expressions
-        .iter()
-        .map(|e| {
-            e.evaluate(values, angles)
-                .map_err(|e| format!("line {line}: {e}"))
-        })
-        .collect()
+    let mut result = Values::new();
+    let mut uncertain = None;
+    for expr in expressions {
+        angles.unproved = false;
+        match expr.evaluate(values, angles) {
+            Ok(value) => result.push(value),
+            Err(e) if angles.program && angles.unproved => uncertain = Some(e),
+            Err(e) => return Err(format!("line {line}: {e}")),
+        }
+    }
+    if let Some(e) = uncertain {
+        angles.unproved = true;
+        return Err(format!("line {line}: {e}"));
+    }
+    Ok(result)
 }
 
 struct Frame {

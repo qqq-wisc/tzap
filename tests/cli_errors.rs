@@ -149,29 +149,29 @@ fn repeated_gate_operands_fail_before_optimization() {
 }
 
 #[test]
-fn qreg_after_gate_is_rejected() {
+fn qreg_redeclaration_after_gate_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let stderr = qasm_error(
         dir.path(),
         "qreg_after_gate.qasm",
-        "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\nh q[0];\nqreg r[1];\n",
+        "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\nh q[0];\nqreg q[1];\n",
     );
     assert!(
-        stderr.contains("qreg declaration after gate"),
+        stderr.contains("duplicate or conflicting register"),
         "got: {stderr}"
     );
 }
 
 #[test]
-fn creg_after_gate_is_rejected() {
+fn creg_redeclaration_after_gate_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     let stderr = qasm_error(
         dir.path(),
         "creg_after_gate.qasm",
-        "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\nh q[0];\ncreg c[1];\n",
+        "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\ncreg c[1];\nh q[0];\ncreg c[1];\n",
     );
     assert!(
-        stderr.contains("creg declaration after gate"),
+        stderr.contains("duplicate or conflicting register"),
         "got: {stderr}"
     );
 }

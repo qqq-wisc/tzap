@@ -26,6 +26,26 @@ impl Default for AngleContext {
     }
 }
 impl AngleContext {
+    /// An unbound real scalar. Equal names denote the same value within
+    /// one circuit. Numeric evaluation requires a closed expression.
+    pub fn symbol(&mut self, name: &str) -> Result<Angle, Error> {
+        let mut chars = name.chars();
+        if name.len() > 1024
+            || !chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+            || !chars.all(|c| c.is_alphanumeric() || c == '_')
+        {
+            return Err(Error::Parse {
+                offset: 0,
+                message: "expected a scalar identifier",
+            });
+        }
+        let mut budget = self.inputs(&[])?;
+        self.intern(
+            NodeKind::Symbol(name.to_owned()),
+            Sign::Unknown,
+            &mut budget,
+        )
+    }
     pub fn with_limits(limits: Limits) -> Self {
         Self {
             limits,
@@ -42,6 +62,11 @@ impl AngleContext {
     /// The scalar add/sub APIs retain literal coefficients and periods.
     #[inline]
     pub(crate) fn merge_phases(&mut self, a: &Angle, sign: i8, b: &Angle) -> Result<Angle, Error> {
+        // Preserve the boundary between a classical runtime value and a
+        // literal. A source backend may need an explicit conversion here.
+        if a.has_symbols() != b.has_symbols() && !a.is_zero() && !b.is_zero() {
+            return Err(Error::PreservedExpression);
+        }
         let mut budget = self.inputs(&[a, b])?;
         if let (Some(a), Some(b)) = (
             a.quarter_turns(RotationPeriod::TwoPi),
@@ -270,6 +295,7 @@ impl AngleContext {
     }
     fn intern(&mut self, kind: NodeKind, sign: Sign, budget: &mut Budget) -> Result<Angle, Error> {
         let mut meta = Metadata {
+            symbols: matches!(kind, NodeKind::Symbol(_)),
             nodes: 1,
             depth: 1,
             bits: 1,
@@ -277,6 +303,7 @@ impl AngleContext {
         };
         let mut child = |a: &Angle| -> Result<(), Error> {
             let m = a.metadata();
+            meta.symbols |= m.symbols;
             meta.nodes = meta
                 .nodes
                 .checked_add(m.nodes)
@@ -290,6 +317,7 @@ impl AngleContext {
             Ok(())
         };
         match &kind {
+            NodeKind::Symbol(_) => {}
             NodeKind::Rational(r) | NodeKind::Pi(r) => meta.bits = r.bits(),
             NodeKind::Sum(terms) => {
                 if terms.len() > budget.limits.max_terms {
@@ -1268,7 +1296,12 @@ impl AngleContext {
         } else {
             scale_digits - significant_digits
         };
-        budget.bits(decades.checked_mul(3321).ok_or(Error::Limit(Resource::Bits))? / 1000)?;
+        budget.bits(
+            decades
+                .checked_mul(3321)
+                .ok_or(Error::Limit(Resource::Bits))?
+                / 1000,
+        )?;
         // Work follows the spelled-out numerator or power of ten, whichever
         // is longer (3.322 > log2 10).
         let spelled = if scale <= 0 {

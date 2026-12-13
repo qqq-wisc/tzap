@@ -31,7 +31,7 @@ type RawNumerical = (
     usize,
     Option<f64>,
 );
-type RawReport = (RawMetrics, RawMetrics, RawMetrics, RawNumerical);
+type RawReport = (RawMetrics, RawMetrics, RawMetrics, RawNumerical, bool);
 
 fn raw_metrics(metrics: Metrics) -> RawMetrics {
     (
@@ -43,7 +43,7 @@ fn raw_metrics(metrics: Metrics) -> RawMetrics {
     )
 }
 
-fn raw_report(report: Report) -> RawReport {
+fn raw_report(report: Report, is_program: bool) -> RawReport {
     (
         raw_metrics(report.input),
         raw_metrics(report.baseline),
@@ -60,6 +60,7 @@ fn raw_report(report: Report) -> RawReport {
             report.numerical.failed_certifications,
             report.numerical.certified_error_bound,
         ),
+        is_program,
     )
 }
 
@@ -123,6 +124,8 @@ fn positive_bound(value: Option<usize>, name: &str) -> PyResult<Option<usize>> {
     decompose_rz = false,
     decompose_cz = false,
     decompose_ccx = false,
+    inline_custom_gates = false,
+    include_paths = None,
     rz_epsilon = crate::optimize::DEFAULT_RZ_EPSILON,
     parallel = false,
     superopt_qubits = None,
@@ -141,6 +144,8 @@ fn _optimize_qasm(
     decompose_rz: bool,
     decompose_cz: bool,
     decompose_ccx: bool,
+    inline_custom_gates: bool,
+    include_paths: Option<Vec<std::path::PathBuf>>,
     rz_epsilon: f64,
     parallel: bool,
     superopt_qubits: Option<usize>,
@@ -179,12 +184,35 @@ fn _optimize_qasm(
         superopt_gates: SuperOptGates::parse(superopt_gates).map_err(PyValueError::new_err)?,
     };
 
-    let circuit = Circuit::from_qasm(qasm).map_err(QasmError::new_err)?;
+    let circuit = match crate::program::Input::classify(qasm) {
+        crate::program::Input::Flat(c) => c,
+        crate::program::Input::Program(version) => {
+            let resolved = version
+                .resolve_includes(qasm, include_paths.as_deref().unwrap_or_default())
+                .map_err(QasmError::new_err)?;
+            let program = version
+                .parse(&resolved, inline_custom_gates)
+                .map_err(QasmError::new_err)?;
+            for warning in program.warnings() {
+                py.import("warnings")?.call_method1("warn", (warning,))?;
+            }
+            let result = py
+                .detach(|| program.optimize(&options))
+                .map_err(|error| OptimizationError::new_err(error.to_string()))?;
+            return Ok((result.qasm, raw_report(result.report, true)));
+        }
+    };
     let (optimized, report) = py
         .detach(|| optimize(&circuit, &options))
         .map_err(|error| OptimizationError::new_err(error.to_string()))?;
     let output = optimized.to_qasm();
-    Ok((output, raw_report(report)))
+    Ok((output, raw_report(report, false)))
+}
+
+/// Use the same dialect detection for the wheel CLI, including headerless input.
+#[pyfunction]
+fn _qasm_note(qasm: &str) -> Option<&'static str> {
+    crate::qasm3::is_qasm3(qasm).then_some(crate::qasm3::EXPERIMENTAL_NOTE)
 }
 
 /// Convert native output without collapsing mixed angles into SDK floats.
@@ -199,6 +227,7 @@ fn _sdk_qasm(qasm: &str) -> PyResult<String> {
 fn python_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_optimize_qasm, module)?)?;
     module.add_function(wrap_pyfunction!(_sdk_qasm, module)?)?;
+    module.add_function(wrap_pyfunction!(_qasm_note, module)?)?;
     let tzap_error = module.py().get_type::<TzapError>();
     let qasm_error = module.py().get_type::<QasmError>();
     let optimization_error = module.py().get_type::<OptimizationError>();

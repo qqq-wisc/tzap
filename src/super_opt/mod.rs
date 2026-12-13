@@ -76,6 +76,7 @@ type QubitVec = SmallVec<[Qubit; 4]>;
 type IndexVec = SmallVec<[usize; 8]>;
 
 mod config;
+mod custom;
 mod error;
 mod incremental;
 mod matrix;
@@ -239,6 +240,7 @@ pub struct SuperOpt {
     collect_subcircuits: bool,
     incremental: bool,
     murm: Option<Arc<Murm>>,
+    custom_config: Option<MurmConfig>,
     /// Matrix cache carried across runs of this pass instance (and its
     /// clones), so repeated fixpoint sweeps skip re-deriving recurring window
     /// shapes. Reuse returns exactly what a cold run would recompute; see
@@ -430,9 +432,15 @@ impl SuperOpt {
             collect_subcircuits: true,
             incremental: false,
             murm: None,
+            custom_config: None,
             store: Rc::default(),
             prev_input: Rc::default(),
         }
+    }
+
+    pub(crate) fn with_custom_gates(mut self, config: MurmConfig) -> Self {
+        self.custom_config = Some(config);
+        self
     }
 
     fn with_murm(mut self, murm: Arc<Murm>) -> Self {
@@ -477,7 +485,7 @@ impl SuperOpt {
         }
         let gates_per_qubit = validate_circuit(circuit)?;
 
-        let frontier = self.take_anchor_frontier(circuit);
+        let mut frontier = self.take_anchor_frontier(circuit);
 
         // Scan state: `arena` owns the live windows, recycling slots as they
         // die; `windows_by_qubit` inverts it so a gate finds the windows it
@@ -492,6 +500,19 @@ impl SuperOpt {
         // Take the persistent store for the duration of this run; an early
         // error drops it, which only costs the next run a cold start.
         let mut store = MatrixStore::take_from(&self.store);
+        let custom = self
+            .custom_config
+            .and_then(|config| custom::Table::for_circuit(circuit, config));
+        let library_changed = match (&store.custom, &custom) {
+            (None, None) => false,
+            (Some(previous), Some(next)) => !Rc::ptr_eq(previous, next),
+            _ => true,
+        };
+        if library_changed {
+            store = MatrixStore::default();
+            store.custom = custom;
+            frontier = None;
+        }
         let mut subcircuits = Vec::new();
         let mut rewrites = RewriteSet::new(circuit.gates.len());
         let mut touched_windows = Vec::new();
@@ -614,7 +635,7 @@ impl SuperOpt {
                 // A single non-identity Clifford+T gate cannot be rewritten to
                 // the empty circuit. Analyze it only when diagnostics were
                 // requested; barrier windows are rejected inside `analyze_window`.
-                if self.collect_subcircuits {
+                if self.collect_subcircuits || matches!(gate, Gate::Custom(_)) {
                     self.analyze_window(
                         circuit,
                         arena.window(window_id as usize),
@@ -999,6 +1020,11 @@ fn unique_qubits(gate: &Gate) -> QubitVec {
         | Gate::rx(_, q)
         | Gate::ry(_, q)
         | Gate::reset(q) => smallvec![*q],
+        Gate::Custom(call) => {
+            let mut qs = QubitVec::from_slice(call.operands());
+            qs.sort_unstable();
+            qs
+        }
         Gate::measure { qubit, .. } => smallvec![*qubit],
         Gate::swap(control, target)
         | Gate::cnot { control, target }
@@ -1046,3 +1072,17 @@ fn unique_qubits(gate: &Gate) -> QubitVec {
 
 #[cfg(test)]
 mod tests;
+
+/// Only construct a custom operation if the complete definition fits the
+/// same exact, bounded coefficient representation as a SuperOpt window.
+pub(crate) fn exact_definition(body: &[Gate], width: usize) -> bool {
+    if !(1..=3).contains(&width) || body.len() > 256 {
+        return false;
+    }
+    let Ok(mut matrix) = UnitaryMatrix::identity(width) else {
+        return false;
+    };
+    let support = &[0, 1, 2][..width];
+    body.iter()
+        .all(|gate| gate.kind().has_exact_matrix() && matrix.apply_gate_left(gate, support).is_ok())
+}

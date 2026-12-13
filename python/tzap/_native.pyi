@@ -9,6 +9,7 @@ __all__ = [
     "TzapError",
     "__version__",
     "_optimize_qasm",
+    "_qasm_note",
     "_sdk_qasm",
 ]
 
@@ -22,6 +23,8 @@ def _optimize_qasm(
     decompose_rz: bool = False,
     decompose_cz: bool = False,
     decompose_ccx: bool = False,
+    inline_custom_gates: bool = False,
+    include_paths: list[str] | None = None,
     rz_epsilon: float = ...,
     parallel: bool = False,
     superopt_qubits: int | None = None,
@@ -35,6 +38,8 @@ def _optimize_qasm(
         tuple[int, int, int, int, int],
         tuple[int, int, int, int, int],
         tuple[int, int, int, int, int, int, bool, int, int, float | None],
+        bool,
     ],
 ]: ...
+def _qasm_note(qasm: str) -> str | None: ...
 def _sdk_qasm(qasm: str) -> str: ...

@@ -4,6 +4,7 @@ use super::*;
 use std::borrow::Cow;
 
 pub(crate) enum ExpressionRef<'a> {
+    Symbol(&'a str),
     Rational(Cow<'a, Rational>),
     Pi(Cow<'a, Rational>),
     Sum(SumTerms<'a>),
@@ -37,6 +38,7 @@ impl Angle {
             }
             Value::Dyadic(bits) => ExpressionRef::Rational(Cow::Owned(Rational::from_bits(*bits))),
             Value::Shared(node) => match &node.kind {
+                NodeKind::Symbol(s) => ExpressionRef::Symbol(s),
                 NodeKind::Rational(r) => ExpressionRef::Rational(Cow::Borrowed(r)),
                 NodeKind::Pi(r) => ExpressionRef::Pi(Cow::Borrowed(r)),
                 NodeKind::Sum(terms) => ExpressionRef::Sum(SumTerms(terms.iter())),

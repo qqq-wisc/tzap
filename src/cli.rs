@@ -126,6 +126,8 @@ pub(crate) const AUTO_PARALLEL_GATES: usize = 1_000_000;
 pub(crate) struct Run {
     /// The input circuit's path, or [`STREAM_PATH`] for stdin.
     pub(crate) input_path: String,
+    pub(crate) inline_custom_gates: bool,
+    pub(crate) include_paths: Vec<std::path::PathBuf>,
     /// Where to write the optimized circuit: a path, [`STREAM_PATH`] for
     /// stdout, or `None` to discard it.
     pub(crate) output_path: Option<String>,
@@ -272,6 +274,8 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
     let mut pbc_max_weight: Option<std::num::NonZeroUsize> = None;
     let mut decompose_rotations = false;
     let mut decompose_cz = false;
+    let mut inline_custom_gates = false;
+    let mut include_paths = Vec::new();
     let mut decompose_ccx = false;
     let mut rz_epsilon: f64 = DEFAULT_RZ_EPSILON;
     let mut parallel: Option<bool> = None;
@@ -302,6 +306,19 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
             "--decompose-rotations" | "--decompose-rz" => decompose_rotations = true,
             "--to-pbc" => to_pbc = true,
             "--pbc-no-opt" => pbc_no_opt = true,
+            "--inline-custom-gates" => inline_custom_gates = true,
+            "-I" | "--include-path" => {
+                i += 1;
+                include_paths.push(std::path::PathBuf::from(parse_string_arg(
+                    &args,
+                    i,
+                    "--include-path",
+                    "a directory",
+                )));
+            }
+            arg if arg.starts_with("-I") && arg.len() > 2 => {
+                include_paths.push(std::path::PathBuf::from(&arg[2..]))
+            }
             "--decompose-cz" => decompose_cz = true,
             "--decompose-ccx" => decompose_ccx = true,
             "--superopt-gates" => {
@@ -602,6 +619,8 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
     Opts {
         action: Action::Optimize(Box::new(Run {
             input_path,
+            inline_custom_gates,
+            include_paths,
             output_path,
             to_pbc,
             pbc_opt,
@@ -668,7 +687,7 @@ fn print_help(ui: &Ui) {
     out.push('\n');
     out.push_str(&format!("  {heading}ARGS{reset}\n"));
     out.push_str(&format!(
-        "    {bold}<input.qasm>{reset}     Input OpenQASM 2.0 file, or - for stdin\n"
+        "    {bold}<input.qasm>{reset}     Input OpenQASM 2.0, 3.0, or 3.1 file, or - for stdin\n"
     ));
     out.push_str(&format!(
         "    {bold}[output]{reset}         Output file, or - for stdout (no output if omitted)\n"
@@ -677,6 +696,9 @@ fn print_help(ui: &Ui) {
     out.push_str(&format!("  {heading}OPTIONS{reset}\n"));
     out.push_str(&format!(
         "    {bold}-o{reset} <file>        Write output to <file> (- for stdout)\n"
+    ));
+    out.push_str(&format!(
+        "    {bold}--inline-custom-gates{reset}   Expand supported OpenQASM 3 gate calls before optimization\n    {bold}-I, --include-path{reset} <dir>  Search an additional OpenQASM include directory (repeatable)\n"
     ));
     out.push_str(&format!(
         "    {bold}--decompose-ccx{reset}  Decompose CCX, CCZ and CSWAP gates into Clifford+T\n"

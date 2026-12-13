@@ -3,6 +3,7 @@ use num_traits::ToPrimitive;
 pub(crate) fn lossy(a: &Angle) -> Result<f64, Error> {
     let number = |r: &super::Rational| r.to_big_rational().to_f64().ok_or(Error::NonFinite);
     let value = match a.expression() {
+        ExpressionRef::Symbol(_) => return Err(Error::PreservedExpression),
         ExpressionRef::Rational(r) => number(&r)?,
         ExpressionRef::Pi(r) => number(&r)? * std::f64::consts::PI,
         ExpressionRef::Sum(terms) => {
@@ -217,6 +218,7 @@ impl Evaluator<'_> {
             return Err("symbolic evaluation node limit");
         }
         let x = match a.expression() {
+            ExpressionRef::Symbol(_) => return Err("unbound angle parameter"),
             ExpressionRef::Rational(r) => self.rational(&r),
             ExpressionRef::Pi(r) => {
                 let r = self.rational(&r);

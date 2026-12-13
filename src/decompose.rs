@@ -201,6 +201,9 @@ impl DecomposeRotations {
             .iter()
             .enumerate()
             .map(|(index, gate)| {
+                if gate.angle().is_some_and(|a| a.has_symbols()) {
+                    return Ok(vec![gate.clone()]);
+                }
                 let result = (|| {
                     if let Some(result) = synthesize_controlled_rotation(gate, epsilon)? {
                         Ok(result)

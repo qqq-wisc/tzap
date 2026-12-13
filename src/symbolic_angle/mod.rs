@@ -264,6 +264,7 @@ pub(super) struct Term {
 }
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum NodeKind {
+    Symbol(String),
     Rational(Rational),
     Pi(Rational),
     Sum(Box<[Term]>),
@@ -276,6 +277,7 @@ pub(super) enum NodeKind {
 }
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Metadata {
+    symbols: bool,
     nodes: usize,
     depth: usize,
     bits: usize,
@@ -475,6 +477,11 @@ impl Angle {
             Proof::Unknown
         }
     }
+    /// Whether evaluation needs a binding for a runtime scalar.
+    #[inline]
+    pub fn has_symbols(&self) -> bool {
+        matches!(&self.0,Value::Shared(node) if node.meta.symbols)
+    }
     #[inline]
     pub fn is_inline(&self) -> bool {
         !matches!(self.0, Value::Shared(_))
@@ -541,6 +548,7 @@ impl Angle {
         match &self.0 {
             Value::Shared(node) => node.meta,
             Value::Rational { n, d } | Value::Pi { n, d } => Metadata {
+                symbols: false,
                 nodes: 1,
                 depth: 1,
                 bits: (32 - n.unsigned_abs().leading_zeros()).max(32 - d.leading_zeros()) as usize,
@@ -558,6 +566,7 @@ impl Angle {
                 } + trailing;
                 let significant = 64 - (significand >> trailing).leading_zeros() as i32;
                 Metadata {
+                    symbols: false,
                     nodes: 1,
                     depth: 1,
                     bits: if power >= 0 {
@@ -590,6 +599,7 @@ impl Angle {
             Value::Shared(node) => match node.kind {
                 NodeKind::Rational(_) => 0,
                 NodeKind::Pi(_) => 1,
+                NodeKind::Symbol(_) => 4,
                 NodeKind::Sum(_) => 2,
                 NodeKind::Product { .. } => 3,
                 NodeKind::Power(..) => 5,
@@ -682,6 +692,7 @@ impl fmt::Display for Angle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         use view::ExpressionRef;
         match self.expression() {
+            ExpressionRef::Symbol(name) => f.write_str(name),
             ExpressionRef::Rational(r) => write!(f, "{r}"),
             ExpressionRef::Pi(r) => write!(f, "({r}*pi)"),
             ExpressionRef::Sum(terms) => {
