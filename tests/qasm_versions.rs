@@ -223,3 +223,30 @@ fn removing_the_last_version_marker_keeps_integer_division_on_reentry() {
         assert_eq!(cli(&out).ok(&out).stdout, out);
     }
 }
+
+#[test]
+fn experimental_note_follows_the_input_dialect_and_stays_off_stdout() {
+    let note = "Note: OpenQASM 3 support is experimental";
+    for (source, expected) in [
+        ("OPENQASM 3; qubit q;", 1),
+        ("OPENQASM 3.0; qubit q;", 1),
+        ("OPENQASM 3.1; qreg q[1];", 1),
+        ("qubit q;", 1),
+        ("// OPENQASM 3.1;\nOPENQASM 2.0; qreg q[1];", 0),
+        ("qreg qubit[1];", 0),
+    ] {
+        for args in [&["-", "-O1", "--json"][..], &["-", "-O1", "-o", "-"]] {
+            let run = Tzap::new(args).stdin(source).run().ok(source);
+            assert_eq!(
+                run.stderr.lines().filter(|&s| s == note).count(),
+                expected,
+                "{source}"
+            );
+            assert!(!run.stdout.contains(note));
+            if args.contains(&"--json") {
+                Json::parse(&run.stdout);
+            }
+        }
+        assert!(cli(source).ok(source).stderr.is_empty());
+    }
+}

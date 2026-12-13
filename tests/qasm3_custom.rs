@@ -288,3 +288,76 @@ fn name_conflicts_are_checked_even_in_opaque_scopes() {
         .ok(source);
     assert_eq!(run.stdout, source);
 }
+
+#[test]
+fn include_search_order_preserves_scope_and_repeated_executable_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let first = root.join("first");
+    let second = root.join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    fs::write(root.join("stdgates.inc"), "invalid local shadow").unwrap();
+    fs::write(root.join("decl.inc"), "const uint n = 2;").unwrap();
+    fs::write(first.join("decl.inc"), "wrong input directory priority").unwrap();
+    fs::write(
+        first.join("body file.inc"),
+        "\u{feff}x q[n-1]; // no newline",
+    )
+    .unwrap();
+    fs::write(second.join("body file.inc"), "wrong search path priority").unwrap();
+    let path = root.join("input.qasm");
+    fs::write(
+        &path,
+        format!(
+            "{HEADER}include 'decl.inc'; qubit[n] q;
+        include \"body file.inc\"; barrier q; include \"body file.inc\";
+        barrier q; t q[0]; t q[0];"
+        ),
+    )
+    .unwrap();
+    let run = Tzap::new(&[
+        path.to_str().unwrap(),
+        "-I",
+        first.to_str().unwrap(),
+        "--include-path",
+        second.to_str().unwrap(),
+        "-O3",
+        "-o",
+        "-",
+    ])
+    .run()
+    .ok("include search");
+    assert_eq!(
+        run.stderr
+            .matches("Note: OpenQASM 3 support is experimental")
+            .count(),
+        1
+    );
+    assert_eq!(run.stdout.matches("x q[n-1];").count(), 2, "{}", run.stdout);
+    assert!(run.stdout.contains("s q[0];"));
+    assert_eq!(parse(&run.stdout).unwrap().num_qubits(), 2);
+}
+
+#[test]
+fn local_includes_are_rejected_even_in_opaque_scopes() {
+    for body in [
+        "box { include \"missing.inc\"; }",
+        "def f() { include \"missing.inc\"; }",
+        "gate f a { include \"missing.inc\"; }",
+        "if (true) include \"missing.inc\";",
+        "for int i in [0:1] { include \"stdgates.inc\"; }",
+        "duration d = durationof({ include \"missing.inc\"; });",
+    ] {
+        let source = format!("{HEADER}qubit q; {body} h q; h q;");
+        let run = Tzap::new(&["-", "-O3", "-o", "-"])
+            .stdin(&source)
+            .run()
+            .failed(body);
+        assert!(
+            run.stdout.is_empty() && run.stderr.contains("global scope"),
+            "{}",
+            run.stderr
+        );
+    }
+}

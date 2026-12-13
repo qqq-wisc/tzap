@@ -62,6 +62,7 @@ else { x q; barrier q; x q; }
     source.write_text(program, encoding="utf-8")
     completed = run_module(source, "-O3", "-o", output)
     assert completed.returncode == 0, completed.stderr
+    assert completed.stderr.count("Note: OpenQASM 3 support is experimental") == 1
     assert output.read_text(encoding="utf-8") == program.replace("h q; h q; ", "")
 
     source.write_text(program + 'include "missing.inc";', encoding="utf-8")
@@ -79,6 +80,7 @@ def test_module_optimizes_to_output_flag(tmp_path):
     completed = run_module(source, "-O1", "-o", output)
 
     assert completed.returncode == 0
+    assert "experimental" not in completed.stderr
     assert "2 -> 0 gates" in completed.stderr
     assert "wrote" in completed.stderr
     assert output.exists()

@@ -325,7 +325,9 @@ peg::parser! {
             / kw("def") name:id() _ "(" _ args:list(<argument(d)>)? _ ")" _ ret(d)? _ b:scope(d) {Kind::Subroutine(name,args.unwrap_or_default(),b)}
         rule assign() = "**="/"<<="/">>="/['+'|'-'|'*'|'/'|'&'|'|'|'~'|'^'|'%']? "="
         rule simple(d: usize) -> Kind<'input> =
-            "include" prelude() file:string() _ ";" {Kind::Include(file)}
+            "include" prelude() file:string() _ ";" {?
+                (d == 0).then_some(Kind::Include(file)).ok_or("include at global scope")
+            }
             / kw("gate") name:id() _ params:("(" _ p:list(<id()>)? _ ")" _ {p})?
                 qubits:list(<id()>) _ body:scope(d) {
                 if name=="ccz" && params.as_ref().is_none_or(Option::is_none) && is_ccz(&qubits,&body) {

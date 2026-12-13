@@ -803,6 +803,9 @@ fn run_program(
     source: &str,
     parse_start: Instant,
 ) {
+    if version == tzap::program::Version::Three {
+        ui.finish_inline(tzap::qasm3::EXPERIMENTAL_NOTE);
+    }
     let major = version.number();
     let label = if run.reads_stdin() {
         "<stdin>"

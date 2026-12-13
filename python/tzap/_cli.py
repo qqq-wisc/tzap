@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from ._core import TzapError, optimize_qasm
-from ._native import __version__
+from ._native import __version__, _qasm_note
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -45,6 +45,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         with open(args.input, "r", encoding="utf-8") as source:
             qasm = source.read()
+        if note := _qasm_note(qasm):
+            print(note, file=sys.stderr)
         passes = None
         if args.passes is not None:
             passes = [name.strip() for name in args.passes.split(",") if name.strip()]

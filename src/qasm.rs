@@ -209,6 +209,14 @@ fn parse_with(
                         "line {line_num}: unsupported include (expected include \"qelib1.inc\")"
                     ));
                 }
+                // A nested library can also depend on qelib1.inc. Import its
+                // builtins once and omit duplicate directives when emitting.
+                if registry.library
+                    && let Some(p) = program.as_deref_mut()
+                {
+                    p.overrides.push((statement.span, String::new()));
+                    continue;
+                }
                 registry.import_library(
                     line_num,
                     Evaluation {

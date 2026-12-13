@@ -20,6 +20,9 @@ use crate::{
 use std::fmt::Write;
 use syntax::{Kind, qasm};
 
+/// CLI diagnostic for the OpenQASM 3 frontend.
+pub const EXPERIMENTAL_NOTE: &str = "Note: OpenQASM 3 support is experimental";
+
 /// For ambiguous headerless files keep the historical OpenQASM 2 default.
 pub fn is_qasm3(source: &str) -> bool {
     if let Ok(version) = qasm::version(source, true) {

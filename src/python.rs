@@ -209,6 +209,12 @@ fn _optimize_qasm(
     Ok((output, raw_report(report, false)))
 }
 
+/// Use the same dialect detection for the wheel CLI, including headerless input.
+#[pyfunction]
+fn _qasm_note(qasm: &str) -> Option<&'static str> {
+    crate::qasm3::is_qasm3(qasm).then_some(crate::qasm3::EXPERIMENTAL_NOTE)
+}
+
 /// Convert native output without collapsing mixed angles into SDK floats.
 #[pyfunction]
 fn _sdk_qasm(qasm: &str) -> PyResult<String> {
@@ -221,6 +227,7 @@ fn _sdk_qasm(qasm: &str) -> PyResult<String> {
 fn python_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_optimize_qasm, module)?)?;
     module.add_function(wrap_pyfunction!(_sdk_qasm, module)?)?;
+    module.add_function(wrap_pyfunction!(_qasm_note, module)?)?;
     let tzap_error = module.py().get_type::<TzapError>();
     let qasm_error = module.py().get_type::<QasmError>();
     let optimization_error = module.py().get_type::<OptimizationError>();

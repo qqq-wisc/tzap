@@ -304,3 +304,28 @@ fn named_cregs_keep_order_width_and_targets_across_folds() {
         assert_eq!((c.num_cbits, c.gates().len()), (3, 7));
     }
 }
+
+#[test]
+fn nested_libraries_share_the_builtin_qelib_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("qelib1.inc"), "invalid local shadow").unwrap();
+    fs::write(
+        root.join("pair.inc"),
+        "include \"qelib1.inc\"; gate pair a { h a; h a; }",
+    )
+    .unwrap();
+    let path = root.join("main.qasm");
+    fs::write(
+        &path,
+        "OPENQASM 2.0; include \"qelib1.inc\"; include \"pair.inc\"; qreg q[1]; pair q;",
+    )
+    .unwrap();
+    let run = Tzap::new(&[path.to_str().unwrap(), "-O3", "-o", "-"])
+        .run()
+        .ok("nested qelib1.inc");
+    assert!(!run.stderr.contains("experimental"));
+    assert_eq!(run.stdout.matches("qelib1.inc").count(), 1);
+    assert!(!run.stdout.contains("pair q;"), "{}", run.stdout);
+    parse_program(&run.stdout).unwrap();
+}

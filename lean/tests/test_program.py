@@ -24,6 +24,10 @@ def optimize(tmp_path, source, *args, error=None):
         capture_output=True,
         timeout=90,
     )
+    if source.startswith("OPENQASM"):
+        assert run.stderr.count("Note: OpenQASM 3 support is experimental") == int(
+            source.startswith("OPENQASM 3")
+        ), run.stderr
     if error:
         assert run.returncode != 0 and error in run.stderr, run.stderr
         assert out.read_text() == "untouched"
@@ -136,9 +140,14 @@ def test_imports(tmp_path, header, reg):
     source = header + 'include "local.inc"; ' + reg + " pair q[0]; x q[0]; x q[0];"
     optimize(tmp_path, source, error="include")
     (lib / "local.inc").write_text('include "inner.inc";\n')
-    (lib / "inner.inc").write_text("gate pair w { h w; h w; }\n")
+    (lib / "inner.inc").write_text(
+        header.split("; ", 1)[1] + "gate pair w { h w; h w; }\n"
+    )
     out = optimize(tmp_path, source, "-I", lib, "--inline-custom-gates", "-O3")
     assert "pair q" not in out and "x q" not in out
+    assert out.count("include ") == 1
+    (lib / "inner.inc").write_text('include "local.inc";')
+    optimize(tmp_path, source, "-I", lib, error="cyclic include")
 
 
 @pytest.mark.parametrize("name", ["PhaseFoldPauli", "PhaseFoldRand"])

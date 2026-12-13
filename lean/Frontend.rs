@@ -170,6 +170,7 @@ fn run() -> Result<(), String> {
     dirs.extend(args.map(PathBuf::from));
     let source = fs::read_to_string(&input).map_err(|e| format!("{}: {e}", input.display()))?;
     let v = if qasm3::is_qasm3(&source) {
+        eprintln!("{}", qasm3::EXPERIMENTAL_NOTE);
         Version::Three
     } else {
         Version::Two

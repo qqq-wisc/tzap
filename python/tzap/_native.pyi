@@ -9,6 +9,7 @@ __all__ = [
     "TzapError",
     "__version__",
     "_optimize_qasm",
+    "_qasm_note",
     "_sdk_qasm",
 ]
 
@@ -40,4 +41,5 @@ def _optimize_qasm(
         bool,
     ],
 ]: ...
+def _qasm_note(qasm: str) -> str | None: ...
 def _sdk_qasm(qasm: str) -> str: ...
