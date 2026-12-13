@@ -914,7 +914,12 @@ fn main() {
     ));
     let bare_pbc = run.to_pbc && run.options.passes.as_ref().is_some_and(Vec::is_empty);
     let (source, bytes, parse_start) = read_input(&ui, &run.input_path);
-    let circuit = match tzap::program::Input::classify(&source) {
+    let input = if run.to_pbc || run.visualize_pbc.is_some() {
+        tzap::program::Input::for_conversion(&source)
+    } else {
+        tzap::program::Input::classify(&source)
+    };
+    let circuit = match input {
         tzap::program::Input::Program(v) => {
             return run_program(v, ui, run, json, start, &source, parse_start);
         }

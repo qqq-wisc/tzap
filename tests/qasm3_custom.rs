@@ -182,7 +182,10 @@ fn phase_passes_fold_symbols_without_sampling_them() {
 #[test]
 fn symbolic_values_are_local_to_a_straight_line_run() {
     let src = "angle[8] a; qubit q; bit b; rz(a) q; a = pi/2; rz(-a) q; b = measure q; rz(a) q; if(b) rz(-a) q;";
-    assert_eq!(run(src, &["-O3"]), src);
+    assert_eq!(
+        run(src, &["-O3"]),
+        src.replace("rz(-a) q; b = measure q; rz(a) q;", " b = measure q; ")
+    );
     let src = "input float[32] u; input float[32] v; input angle[8] a; qubit[2] q;
 rz((u+v)-u) q[0]; rz(-v) q[0]; barrier q;
 rz(u) q[1]; rz(v) q[1]; barrier q; rz(a) q[0]; rz(u) q[0];

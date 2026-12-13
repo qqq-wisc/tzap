@@ -47,7 +47,12 @@ pub(super) enum Kind<'a> {
     Constant(&'a str, &'a str, &'a str),
     Call(Call<'a>),
     Reset(Operand<'a>),
-    Measure(Operand<'a>, Option<Operand<'a>>),
+    Measure {
+        q: Operand<'a>,
+        dest: Option<Operand<'a>>,
+        // Return and compound assignment also read or transfer control.
+        plain: bool,
+    },
     Calibration(&'a str),
     Fence,
 }
@@ -338,11 +343,11 @@ peg::parser! {
                 Kind::Declare(a,m.flatten())
             }
             / kw("reset") q:operand(d) _ ";" {Kind::Reset(q)}
-            / kw("return") q:measure(d) _ ";" {Kind::Measure(q,None)}
-            / q:measure(d) _ c:("->" _ c:indexed(d) _ {c})? ";" {Kind::Measure(q,c)}
+            / kw("return") q:measure(d) _ ";" {Kind::Measure{q,dest:None,plain:false}}
+            / q:measure(d) _ c:("->" _ c:indexed(d) _ {c})? ";" {Kind::Measure{q,dest:c,plain:true}}
             / c:indexed(d) _ op:$(assign()) _ value:(q:measure(d) {Some(q)} / rhs(d,op=="=") {None}) _ ";" {
                 match value {
-                    Some(q) => Kind::Measure(q,Some(c)),
+                    Some(q) => Kind::Measure{q,dest:Some(c),plain:op=="="},
                     None => Kind::Fence,
                 }
             }

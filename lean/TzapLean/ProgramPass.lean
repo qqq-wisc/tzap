@@ -33,18 +33,18 @@ theorem rebuild (ops : List Op) : (split ops).flatMap Chunk.ops = ops := by
     | cons x xs => cases op <;> cases x <;> simp_all [prepend, Chunk.ops]
 
 structure RegionPass where
-  run : Nat → List Op → List Op
+  run : Shape → List Op → List Op
   correct : ∀ n ops, semantics n (run n ops) = semantics n ops
 
 def pauliPass : RegionPass where
-  run := Pauli.fold
+  run k := Pauli.fold k.qubits
   correct n ops := by funext v fx; exact fold_correct v fx ops
 
-def onNative (p : Pass) (n : Nat) : Chunk → List Op
-  | .native gs => (runPassRaw p (.ofGates n 0 gs)).gates.map Op.gate
+def onNative (p : Pass) (n : Shape) : Chunk → List Op
+  | .native gs => (runPassRaw p (.ofGates n.qubits n.bits gs)).gates.map Op.gate
   | .other op => [op]
 
-theorem onNative_correct (p : Pass) (n : Nat) (xs : List Chunk) :
+theorem onNative_correct (p : Pass) (n : Shape) (xs : List Chunk) :
     semantics n (xs.flatMap (onNative p n)) = semantics n (xs.flatMap Chunk.ops) := by
   funext v fx ρ
   induction xs generalizing ρ with
@@ -58,29 +58,29 @@ theorem onNative_correct (p : Pass) (n : Nat) (xs : List Chunk) :
       simp only [onNative, Chunk.ops, run_gates, runPassRaw]
       split
       · rename_i hw
-        exact congrArg (run v fx (xs.flatMap Chunk.ops)) (p.correct (Circuit.of (.ofGates n 0 gs) hw) ρ)
+        exact congrArg (run v fx (xs.flatMap Chunk.ops)) (p.correct (Circuit.of (.ofGates n.qubits n.bits gs) hw) ρ)
       · rfl
 
 def liftPass (p : Pass) : RegionPass where
   run n ops := (split ops).flatMap (onNative p n)
   correct n ops := by rw [onNative_correct, rebuild]
 
-def sweep (ps : List RegionPass) (n : Nat) (ops : List Op) : List Op :=
+def sweep (ps : List RegionPass) (n : Shape) (ops : List Op) : List Op :=
   ps.foldl (fun xs p => p.run n xs) ops
 
-theorem sweep_correct (ps : List RegionPass) (n : Nat) (ops : List Op) :
+theorem sweep_correct (ps : List RegionPass) (n : Shape) (ops : List Op) :
     semantics n (sweep ps n ops) = semantics n ops := by
   induction ps generalizing ops with
   | nil => rfl
   | cons p ps ih => exact (ih (p.run n ops)).trans (p.correct n ops)
 
-def repeatSweep (ps : List RegionPass) (n : Nat) : Nat → List Op → List Op
+def repeatSweep (ps : List RegionPass) (n : Shape) : Nat → List Op → List Op
   | 0, ops => ops
   | fuel+1, ops =>
     let next := sweep ps n ops
     if next.length < ops.length then repeatSweep ps n fuel next else next
 
-theorem repeat_correct (ps : List RegionPass) (n fuel : Nat) (ops : List Op) :
+theorem repeat_correct (ps : List RegionPass) (n : Shape) (fuel : Nat) (ops : List Op) :
     semantics n (repeatSweep ps n fuel ops) = semantics n ops := by
   induction fuel generalizing ops with
   | zero => rfl
@@ -90,7 +90,7 @@ theorem repeat_correct (ps : List RegionPass) (n fuel : Nat) (ops : List Op) :
     · exact (ih _).trans (sweep_correct ps n ops)
     · exact sweep_correct ps n ops
 
-theorem optimize_correct {ι : Type} {width : ι → Nat} (s : Stmt width n m)
+theorem optimize_correct {ι : Type} {width : ι → Shape} (s : Stmt width n m)
     (code : ι → List Op) (ps : ι → List RegionPass) (rounds : ι → Nat) :
     execute (link width (fun i => repeatSweep (ps i) (width i) (rounds i) (code i))) s =
       execute (link width code) s := by
@@ -101,8 +101,8 @@ theorem optimize_correct {ι : Type} {width : ι → Nat} (s : Stmt width n m)
 /-- Use the existing sampled circuit pipeline at each static site. Any
 joint source of seeds with the specified marginals suffices. The bound
 covers all input states, parameter values and loop fuel at once. -/
-theorem pipeline_error {ι : Type} [Fintype ι] {width : ι → Nat}
-    (s : Stmt width n m) (p : ι → RandPass) (c : (i : ι) → Circuit (width i) 0)
+theorem pipeline_error {ι : Type} [Fintype ι] {width : ι → Shape}
+    (s : Stmt width n m) (p : ι → RandPass) (c : (i : ι) → Circuit (width i).qubits (width i).bits)
     (pre post : ι → List Op) {Ω : Type} (μ : PMF Ω)
     (draw : (i : ι) → Ω → (p i).Seed (c i))
     (marginal : ∀ i, μ.map (draw i) = (p i).dist (c i)) :

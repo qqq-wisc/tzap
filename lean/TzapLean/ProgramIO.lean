@@ -9,10 +9,10 @@ open Pauli
 -- Retain at most one table between sites, even in programs with many branches.
 abbrev Cache := IO.Ref (Option (MurmConfig × Murm))
 
-private def table (cache : Cache) (n : Nat) (ops : List Op) (o : Options)
+private def table (cache : Cache) (n : Shape) (ops : List Op) (o : Options)
     (forbidden : GateSet) (names : List PassName) : IO (SuperOptConfig × Murm) := do
   let gs := ops.filterMap Op.asGate
-  let c := RawCircuit.ofGates n 0 gs
+  let c := RawCircuit.ofGates n.qubits n.bits gs
   let (cfg, key) := resolveBounds o c.gateSet forbidden
   if !names.contains .SuperOpt || key.basis.isEmpty then return (cfg, default)
   if let some (prev, m) ← cache.get then
@@ -30,13 +30,13 @@ private def deterministic (cfg : SuperOptConfig) (m : Murm) : PassName → Optio
   | .DecomposeToffoli => some (liftPass DecomposeToffoli)
   | .DecomposeCz => some (liftPass DecomposeCz)
 
-private def sampled (n : Nat) (ops : List Op) : IO (List Op) := do
+private def sampled (n : Shape) (ops : List Op) : IO (List Op) := do
   let pieces ← (split ops).mapM fun chunk => do
     match chunk with
     | .native gs =>
       -- A segment without any Z phases has no candidate for this pass.
       unless gs.any (fun g => (rotAngle g).isSome) do return chunk.ops
-      let c := RawCircuit.ofGates n 0 gs
+      let c := RawCircuit.ofGates n.qubits n.bits gs
       if hw : c.Wf then
         let result ← PhaseFoldRandExec.run (Circuit.of c hw)
         return result.raw.gates.map Op.gate
@@ -44,7 +44,7 @@ private def sampled (n : Nat) (ops : List Op) : IO (List Op) := do
     | .other _ => return chunk.ops
   return pieces.flatten
 
-private def rounds (cache : Cache) (n : Nat) (o : Options) (names : List PassName)
+private def rounds (cache : Cache) (n : Shape) (o : Options) (names : List PassName)
     (cfg : SuperOptConfig) (m : Murm) : Nat → List Op → IO (List Op)
   | 0, ops => pure ops
   | fuel+1, ops => do
@@ -66,7 +66,7 @@ private def rounds (cache : Cache) (n : Nat) (o : Options) (names : List PassNam
     if next.length < ops.length then rounds cache n o names cfg m fuel next
     else return next
 
-private def stage (cache : Cache) (n : Nat) (ops : List Op) (o : Options)
+private def stage (cache : Cache) (n : Shape) (ops : List Op) (o : Options)
     (forbidden : GateSet) : IO (List Op) := do
   let names := o.passes.getD o.level.pipeline
   let fuel := if o.fixpoint then ops.length + 1
@@ -75,13 +75,13 @@ private def stage (cache : Cache) (n : Nat) (ops : List Op) (o : Options)
   let (cfg, m) ← table cache n ops o forbidden (if o.passes.isSome then [] else names)
   if o.passes.isNone then
     if let [.native gs] := split ops then
-      let result ← runConfigured cfg m (.ofGates n 0 gs) o
+      let result ← runConfigured cfg m (.ofGates n.qubits n.bits gs) o
       return result.gates.map Op.gate
   if !names.contains .PhaseFoldRand && !(o.passes.isSome && names.contains .SuperOpt) then
     return repeatSweep (names.filterMap (deterministic cfg m)) n fuel ops
   rounds cache n o names cfg m fuel ops
 
-def optimizeRegion (cache : Cache) (n : Nat) (ops : List Op) (o : Options) : IO (List Op) := do
+def optimizeRegion (cache : Cache) (n : Shape) (ops : List Op) (o : Options) : IO (List Op) := do
   let before ← stage cache n ops o GateSet.empty
   if o.passes.isSome || !(o.decomposeCcx || o.decomposeCz) then return before
   let mut after := before
@@ -95,7 +95,7 @@ private def line (h : IO.FS.Handle) : IO String := do
   if row.isEmpty then throw (IO.userError "OpenQASM frontend closed before completing the program")
   return row.trimAscii.toString
 
-private def region (h : IO.FS.Handle) (n : Nat) : IO (List Op) := do
+private def region (h : IO.FS.Handle) (n : Shape) : IO (List Op) := do
   let mut ops := #[]
   repeat
     let row ← line h
@@ -103,9 +103,9 @@ private def region (h : IO.FS.Handle) (n : Nat) : IO (List Op) := do
     let some op := RegionCodec.decode row | throw (IO.userError s!"invalid operation: {row}")
     match op with
     | .gate g =>
-      unless g.Wf ∧ g.InRange n 0 do throw (IO.userError s!"invalid gate: {row}")
+      unless g.Wf ∧ g.InRange n.qubits n.bits do throw (IO.userError s!"invalid gate: {row}")
     | .rotation p _ =>
-      unless ∀ g ∈ p.word, g.InRange n 0 do throw (IO.userError s!"invalid rotation: {row}")
+      unless ∀ g ∈ p.word, g.InRange n.qubits n.bits do throw (IO.userError s!"invalid rotation: {row}")
     | .fixed _ => pure ()
     ops := ops.push op
   return ops.toList
@@ -125,14 +125,17 @@ private def process (src dst : IO.FS.Handle) (o : Options) : IO (String × Repor
       unless (← line src) == "done" do throw (IO.userError "missing program output")
       if o.verbose then IO.eprintln s!"  Optimized {count} static regions"
       return (← src.readToEnd, ⟨before, after⟩)
-    let ["region", width] := row.splitOn " " | throw (IO.userError "expected a gate region")
-    let some n := width.toNat? | throw (IO.userError "invalid region width")
+    let ["region", width, bits] := row.splitOn " " | throw (IO.userError "expected a gate region")
+    let some qubits := width.toNat? | throw (IO.userError "invalid region width")
+    let some cbits := bits.toNat? | throw (IO.userError "invalid classical width")
+    let n : Shape := ⟨qubits, cbits⟩
     let ops ← region src n
     count := count + 1
     let out ← optimizeRegion cache n ops o
     if out == ops then dst.putStrLn "same"
     else
-      let some rows := RegionCodec.checked out | throw (IO.userError "region round-trip failed")
+      let some rows := RegionCodec.checkedRewrite ops out |
+        throw (IO.userError "region round-trip or measurement check failed")
       dst.putStrLn (String.intercalate "\n" (rows ++ ["."]))
     dst.flush
   throw (IO.userError "missing program output")

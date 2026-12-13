@@ -16,11 +16,12 @@ use tzap::{
 
 fn send(c: &Circuit, out: &mut impl Write) -> io::Result<()> {
     let mut atoms = HashMap::new();
-    writeln!(out, "region {}", c.num_qubits)?;
+    writeln!(out, "region {} {}", c.num_qubits, c.num_cbits)?;
     for (i, g) in c.gates().iter().enumerate() {
         use Gate::*;
         let name = g.kind().name();
         match g {
+            measure { qubit, cbit } => writeln!(out, "measure {qubit} {cbit}")?,
             h(q) | x(q) | z(q) | s(q) | sdg(q) | t(q) | tdg(q) => writeln!(out, "{name} {q}")?,
             cnot {
                 control: a,
@@ -101,6 +102,10 @@ fn angle(ctx: &mut AngleContext, c: &Circuit, tokens: &[&str]) -> Option<Angle> 
 fn receive(ctx: &mut AngleContext, c: &Circuit, row: &str) -> Option<Gate> {
     use Gate::*;
     Some(match row.split(' ').collect::<Vec<_>>().as_slice() {
+        ["measure", q, c] => measure {
+            qubit: q.parse().ok()?,
+            cbit: c.parse().ok()?,
+        },
         ["fixed", i] => c.gates().get(i.parse::<usize>().ok()?)?.clone(),
         ["rz", q, n, d] => rz(
             ctx.big_pi_fraction(n.parse().ok()?, d.parse().ok()?).ok()?,
@@ -179,7 +184,7 @@ fn run() -> Result<(), String> {
     let result = program.rewrite_regions(|c| {
         send(c, &mut out).map_err(|e| e.to_string())?;
         let mut ctx = AngleContext::default();
-        let mut result = Circuit::new(c.num_qubits);
+        let mut result = Circuit::with_cbits(c.num_qubits, c.num_cbits);
         loop {
             let row = lines
                 .next()

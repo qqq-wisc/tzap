@@ -45,6 +45,7 @@ def decode (row : String) : Option Op := do
       | "s" => some (.s q) | "sdg" => some (.sdg q)
       | "t" => some (.t q) | "tdg" => some (.tdg q)
       | _ => none)
+  | ["measure", q, c] => return .gate (.measure (← q.toNat?) (← c.toNat?))
   | ["cx", a, b] => return .gate (.cnot (← a.toNat?) (← b.toNat?))
   | ["cz", a, b] => return .gate (.cz (← a.toNat?) (← b.toNat?))
   | ["ccx", a, b, c] => return .gate (.ccx (← a.toNat?) (← b.toNat?) (← c.toNat?))
@@ -61,6 +62,7 @@ private def tokens : Angle → List String → List String
 def encode : Op → String
   | .fixed i => s!"fixed {i}"
   | .gate (.rz a q) => s!"rz {q} {a.num} {a.den}"
+  | .gate (.measure q c) => s!"measure {q} {c}"
   | .gate g => String.intercalate " " (g.kind.qasmName :: g.qubitsOf.map toString)
   | .rotation p a =>
     let axis := match p with
@@ -77,6 +79,24 @@ theorem checked_sound {ops rows} (h : checked ops = some rows) :
   dsimp only at h
   split at h
   · cases h; assumption
+  · contradiction
+
+/-- The sequence includes overwritten destinations. Equality of the final
+store alone would not ensure preservation of each intermediate readout. -/
+def readouts (ops : List Op) : List (Qubit × CBit) :=
+  ops.filterMap fun op => match op with
+    | .gate (.measure q c) => some (q,c)
+    | _ => none
+
+def checkedRewrite (before after : List Op) : Option (List String) :=
+  if readouts after = readouts before then checked after else none
+
+theorem checkedRewrite_sound {before after rows}
+    (h : checkedRewrite before after = some rows) :
+    rows.mapM decode = some after ∧ readouts after = readouts before := by
+  unfold checkedRewrite at h
+  split at h
+  · exact ⟨checked_sound h, by assumption⟩
   · contradiction
 
 end TzapLean.RegionCodec

@@ -183,3 +183,67 @@ fn fixed_width_constants_wrap_and_truncate_before_gate_binding() {
 }
 
 mod upstream;
+
+#[test]
+fn measured_blocks_preserve_full_channel_for_every_initial_store() {
+    use crate::{circuit::Gate, semantics::channel::circuit_channel};
+
+    // Expand the source bindings independently of the local bit numbering.
+    // dst[0] aliases an overwritten bit. Other bits survive the entire block.
+    fn expanded(body: &str) -> Circuit {
+        let p = parse(body).unwrap();
+        assert_eq!(p.regions.len(), 1);
+        let r = &p.regions[0];
+        assert_eq!(r.circuit.num_cbits, 2);
+        let mut out = Circuit::with_cbits(2, 4);
+        let mut addresses = vec![];
+        for gate in r.circuit.gates() {
+            let mut gate = gate.map_qubits(|q| match r.names[q as usize].as_str() {
+                "q[0]" => 0,
+                "q[1]" => 1,
+                name => panic!("unexpected wire {name}"),
+            });
+            if let Gate::measure { qubit, cbit } = &mut gate {
+                addresses.push((*qubit, *cbit));
+                *cbit = [3, 0][*cbit as usize];
+            }
+            out.apply(gate);
+        }
+        assert_eq!(addresses, [(0, 0), (1, 1), (1, 0)]);
+        out
+    }
+
+    let source = r#"OPENQASM 3.1; include "stdgates.inc";
+        qubit[2] q; bit[2] left; bit[2] right; let dst = right[1] ++ left[0];
+        h q[0]; cx q[0],q[1]; t q[0];
+        dst = measure q;
+        tdg q[0]; h q[1]; s q[1];
+        measure q[1] -> right[1];
+        sdg q[1]; h q[0];"#;
+    let before = expanded(source);
+    for passes in [
+        None,
+        Some(vec![PassName::PhaseFoldRand]),
+        Some(vec![PassName::PhaseFoldPauli]),
+    ] {
+        let options = Options {
+            passes,
+            level: Level::O3,
+            ..Default::default()
+        };
+        let result = parse(source).unwrap().optimize(&options).unwrap();
+        assert!(result.qasm.contains("dst = measure q;"));
+        assert!(result.qasm.contains("measure q[1] -> right[1];"));
+        let after = expanded(&result.qasm);
+        assert!(
+            after.gates().len() < before.gates().len(),
+            "{}",
+            result.qasm
+        );
+        for initial in 0..16 {
+            let bits = (0..4).map(|i| initial & (1 << i) != 0).collect::<Vec<_>>();
+            let channel = |c| circuit_channel(c, &bits, Default::default()).unwrap();
+            channel(&before).compare(&channel(&after)).unwrap();
+        }
+    }
+}

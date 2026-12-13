@@ -7,7 +7,6 @@ from functools import lru_cache
 
 import numpy as np
 import pytest
-import tzap
 
 pytest.importorskip("qiskit")
 from qiskit import qasm2
@@ -48,6 +47,8 @@ def _operator(source):
 
 
 def _run(source):
+    import tzap
+
     result = tzap.optimize_qasm(source, level="O3").qasm
     qasm2.loads(result, strict=True)
     return result
@@ -98,13 +99,13 @@ def _unitary(operation):
     return _operator(PAIR + operation + ";").data
 
 
-def _channels(source):
+def _channels(source, initial=0):
     """Track each classical result and its full two-qubit quantum channel.
 
     Read a register guard once per statement, even when a broadcast writes
     that same register. Qiskit supplies matrices only for unitary statements.
     """
-    states = [(0, np.eye(4))]
+    states = [(initial, np.eye(4))]
     for op in source.removeprefix(PAIR).split(";"):
         op = op.strip()
         if not op or op.startswith("barrier "):
@@ -142,6 +143,27 @@ def _channels(source):
     return channels
 
 
+OVERWRITE = (
+    PAIR
+    + """
+    t q[0]; measure q[0] -> c[1]; tdg q[0];
+    if(c==3) x q[1];
+    t q[1]; measure q[1] -> c[1]; t q[1];
+    if(c==1) h q[0];
+"""
+)
+
+
+@pytest.mark.parametrize("initial", range(4))
+def test_o3_preserves_unwritten_bit_and_both_feedback_reads(initial):
+    out = _run(OVERWRITE)
+    assert "tdg " not in out
+    before, after = _channels(OVERWRITE, initial), _channels(out, initial)
+    assert before.keys() == after.keys()
+    for value in before:
+        np.testing.assert_allclose(before[value], after[value], atol=1e-12, rtol=0)
+
+
 @pytest.mark.parametrize("guard", range(4))
 def test_classical_feedback_measurement_overwrite_and_reset(guard):
     source = (
@@ -166,6 +188,8 @@ def test_classical_feedback_measurement_overwrite_and_reset(guard):
 
 
 def test_trusted_imports_are_opt_in_and_resolve_with_legacy_names(tmp_path):
+    import tzap
+
     (tmp_path / "f.inc").write_text("gate f(a) b { U(0,0,a) b; }")
     src = 'include "f.inc"; qreg bit[1]; f(1/2) bit; barrier bit;'
     with pytest.raises(tzap.QasmError, match="unresolved include"):

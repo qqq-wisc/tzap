@@ -286,7 +286,7 @@ def test_parallel_mode_preserves_classical_register_and_measurement():
     assert result.report.output.gates == 2
 
 
-def test_multiple_quantum_and_classical_registers_are_flattened_correctly():
+def test_measurement_preserves_named_quantum_and_classical_registers():
     circuit = """\
 OPENQASM 2.0;
 include "qelib1.inc";
@@ -300,10 +300,7 @@ measure right[0] -> second[1];
 
     result = tzap.optimize_qasm(circuit, passes=["CancelGates"])
 
-    assert "qreg q[3];" in result.qasm
-    assert "creg c[3];" in result.qasm
-    assert "cx q[0],q[2];" in result.qasm
-    assert "measure q[1] -> c[2];" in result.qasm
+    assert result.qasm == circuit
 
 
 def test_empty_circuit_round_trip():

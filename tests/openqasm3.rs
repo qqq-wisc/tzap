@@ -204,7 +204,13 @@ c = measure q[0]; reset q[2]; gate local3 a { h a; t a; } local3 q[0];";
     let p = parse(body).unwrap();
     assert_eq!(p.gate_count(), GateKind::ALL.len());
     assert_eq!(p.gate_set().iter().collect::<Vec<_>>(), GateKind::ALL);
-    assert_eq!(p.regions().next().unwrap().gates().len(), 25);
+    let region = p.regions().next().unwrap();
+    assert_eq!(region.gates().len(), 26);
+    assert_eq!(region.num_cbits, 1);
+    assert!(matches!(
+        region.gates().last(),
+        Some(Gate::measure { qubit: 0, cbit: 0 })
+    ));
     let out = cancel(&body.replace("bit c;", "bit c; x q[2]; x q[2];"));
     for name in [
         "sx ",

@@ -69,6 +69,24 @@ pub fn parse_numeric_sdk(qasm: &str) -> Result<Circuit, String> {
     parse_with(qasm, ParseLimits::default(), true, None)
 }
 
+/// A measured flat circuit would serialize every destination as c[i].
+/// Use the program writer when the user has a different register layout.
+pub(crate) fn needs_classical_layout(source: &str) -> bool {
+    if !source.contains("measure") {
+        return false;
+    }
+    let mut scanner = scan::Scanner::new(source);
+    let mut named = false;
+    while let Ok(Some(stmt)) = scanner.next() {
+        match scan::identifier(stmt.text.trim()) {
+            ("creg", rest) => named |= scan::identifier(rest.trim()).0 != "c",
+            ("measure", _) => return named,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Parse resolved OpenQASM 2.0 source as a set of independently optimizable regions.
 pub fn parse_program(qasm: &str) -> Result<Program<'_>, String> {
     let mut program = Program::new(qasm, crate::program::Version::Two);
@@ -127,19 +145,23 @@ fn parse_with(
             (None, text, (keyword, rest))
         };
         let rest = rest.trim();
+        // A guarded register measurement evaluates its guard just once.
+        // Keep it atomic even when the destination is the guard register.
+        let guarded_measure = keyword == "measure" && guard.is_some();
         if let Some(p) = program.as_deref_mut() {
-            if matches!(
-                keyword,
-                "gate"
-                    | "opaque"
-                    | "include"
-                    | "OPENQASM"
-                    | "barrier"
-                    | "qreg"
-                    | "creg"
-                    | "measure"
-                    | "reset"
-            ) {
+            if guarded_measure
+                || matches!(
+                    keyword,
+                    "gate"
+                        | "opaque"
+                        | "include"
+                        | "OPENQASM"
+                        | "barrier"
+                        | "qreg"
+                        | "creg"
+                        | "reset"
+                )
+            {
                 block.finish(p, &mut gates, &registers, registry.library);
             } else {
                 block.begin(guard, p, &mut gates, &registers, registry.library);
@@ -266,13 +288,23 @@ fn parse_with(
                     if width != operand_width(c, &cregisters, line_num, true)? {
                         return Err(format!("line {line_num}: measure operand size mismatch"));
                     }
-                    p.fixed.gates += width;
-                    p.fixed.depth += 1;
-                    p.fixed_set.insert(GateKind::Measure);
-                    continue;
+                    if guarded_measure || width == 0 || width > p.budget || width > 1_000_000 {
+                        block.finish(p, &mut gates, &registers, registry.library);
+                        p.fixed.gates += width;
+                        p.fixed.depth += 1;
+                        p.fixed_set.insert(GateKind::Measure);
+                        continue;
+                    }
+                    if width > 1 {
+                        p.budget -= width;
+                    }
                 }
+                let start = gates.len();
                 for (qubit, cbit) in parse_measure(rest, &registers, &cregisters, line_num)? {
                     gates.push(Gate::measure { qubit, cbit });
+                }
+                if program.is_some() {
+                    block.measure(statement.span, start..gates.len());
                 }
             }
             "reset" => {

@@ -10,15 +10,24 @@ use super::{
 use crate::{
     angle::Angle,
     circuit::{Circuit, Gate, GateSet},
+    program::Readout,
 };
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
 };
 
+fn compatible(a: Index, b: Index) -> bool {
+    matches!((a, b), (Index::Fixed(_), Index::Fixed(_))) || a == b
+}
+
 #[derive(Default)]
 struct Builder<'a> {
     ids: HashMap<Wire<'a>, u32>,
+    bits: HashMap<Wire<'a>, u32>,
+    bit_indices: HashMap<usize, Index<'a>>,
+    bit_count: u32,
+    readouts: Vec<Readout>,
     // Two different subscripts of the same register may alias at runtime.
     indices: HashMap<usize, Index<'a>>,
     names: Vec<String>,
@@ -42,7 +51,7 @@ impl<'a> Builder<'a> {
             return;
         }
         let b = std::mem::take(self);
-        let mut circuit = Circuit::new(b.names.len());
+        let mut circuit = Circuit::with_cbits(b.names.len(), b.bit_count as usize);
         circuit.gates = b.gates;
         let mut shadowed = GateSet::EMPTY;
         for name in &scope.blocked {
@@ -56,6 +65,7 @@ impl<'a> Builder<'a> {
             }
         }
         p.regions.push(Region {
+            readouts: b.readouts,
             legacy: None,
             angle_widths: if circuit
                 .gates()
@@ -77,6 +87,103 @@ impl<'a> Builder<'a> {
         });
     }
 
+    // Use identical alias and physical-wire checks for gates and readouts.
+    fn prepare(
+        &mut self,
+        lanes: impl Iterator<Item = Wire<'a>>,
+        scope: &Scope<'_>,
+        p: &mut Program,
+    ) -> bool {
+        let mut local = HashMap::new();
+        for Wire(id, index) in lanes {
+            if local
+                .insert(id, index)
+                .is_some_and(|i| !compatible(i, index))
+            {
+                self.finish(p, scope);
+                return false;
+            }
+        }
+        // Formal parameters cannot overlap each other, but the caller
+        // may pass a hardware qubit also named directly in the body.
+        if scope.in_subroutine {
+            let physical = local.contains_key(&0);
+            if physical && local.len() > 1 {
+                self.finish(p, scope);
+                return false;
+            }
+            if !self.indices.is_empty() && self.indices.contains_key(&0) != physical {
+                self.finish(p, scope);
+            }
+        }
+        if local.iter().any(|(id, index)| {
+            self.indices
+                .get(id)
+                .is_some_and(|i| !compatible(*i, *index))
+        }) {
+            self.finish(p, scope)
+        }
+        self.indices.extend(local);
+        true
+    }
+
+    fn measure(
+        &mut self,
+        qs: &Lanes<'a>,
+        destination: impl Fn(usize) -> Option<Wire<'a>>,
+        stmt: &Statement,
+        scope: &Scope<'_>,
+        p: &mut Program,
+    ) -> bool {
+        if stmt.annotated || scope.blocked.contains("measure") || qs.len() > p.budget {
+            return false;
+        }
+        // c[i] and c[0] can denote the same bit. Never claim they are
+        // independent slots of one block unless their indices are known.
+        if (0..qs.len())
+            .filter_map(&destination)
+            .any(|Wire(id, index)| {
+                self.bit_indices
+                    .get(&id)
+                    .is_some_and(|i| !compatible(*i, index))
+            })
+        {
+            self.finish(p, scope);
+        }
+        if !self.prepare(qs.iter().map(|lane| lane.0), scope, p) {
+            return false;
+        }
+        if qs.len() > 1 {
+            p.budget -= qs.len();
+        }
+        let start = self.gates.len();
+        for (i, lane) in qs.iter().enumerate() {
+            let qubit = self.intern(lane);
+            // A discarded outcome gets a private bit that no program operand
+            // can read. Actual destinations share IDs, including aliases.
+            let cbit = if let Some(wire) = destination(i) {
+                self.bit_indices.insert(wire.0, wire.1);
+                *self.bits.entry(wire).or_insert_with(|| {
+                    let id = self.bit_count;
+                    self.bit_count += 1;
+                    id
+                })
+            } else {
+                let id = self.bit_count;
+                self.bit_count += 1;
+                id
+            };
+            self.gates.push(Gate::measure { qubit, cbit });
+        }
+        self.readouts.push(Readout {
+            statement: self.spans.len(),
+            gates: start..self.gates.len(),
+        });
+        self.spans.push(stmt.span.clone());
+        self.single = stmt.single;
+        true
+    }
+
     fn add(
         &mut self,
         op: Resolved,
@@ -96,38 +203,9 @@ impl<'a> Builder<'a> {
         {
             return Err("incompatible broadcast widths".into());
         }
-        let mut local = HashMap::new();
-        let compatible =
-            |a: Index, b: Index| matches!((a, b), (Index::Fixed(_), Index::Fixed(_))) || a == b;
-        for (Wire(id, index), _) in args.iter().flatten() {
-            if local
-                .insert(*id, *index)
-                .is_some_and(|i| !compatible(i, *index))
-            {
-                self.finish(p, scope);
-                return Ok(());
-            }
+        if !self.prepare(args.iter().flatten().map(|lane| lane.0), scope, p) {
+            return Ok(());
         }
-        // Formal parameters cannot overlap each other, but the caller
-        // may pass a hardware qubit also named directly in the body.
-        if scope.in_subroutine {
-            let physical = local.contains_key(&0);
-            if physical && local.len() > 1 {
-                self.finish(p, scope);
-                return Ok(());
-            }
-            if !self.indices.is_empty() && self.indices.contains_key(&0) != physical {
-                self.finish(p, scope);
-            }
-        }
-        if local.iter().any(|(id, index)| {
-            self.indices
-                .get(id)
-                .is_some_and(|i| !compatible(*i, *index))
-        }) {
-            self.finish(p, scope)
-        }
-        self.indices.extend(local);
         self.force |= matches!(op, Resolved::Expanded(_));
         if width > 1 || op.cost() > 1 || matches!(op, Resolved::Expanded(_)) {
             p.budget = p
@@ -197,12 +275,76 @@ impl Program<'_> {
                     continue;
                 }
             }
-            builder.finish(self, &scope);
             if let Some(name) = stmt.kind.binding()
                 && !declared.insert(name)
             {
                 return Err(line_error(format!("duplicate declaration '{name}'")));
             }
+            if let Kind::Measure { q, dest, plain } = &stmt.kind {
+                if let Some(qs) = scope.resolve(q, true).map_err(&line_error)? {
+                    let cs = if !scope.blocked.contains("measure")
+                        && let Some(c) = dest
+                    {
+                        scope.resolve(c, false).map_err(&line_error)?
+                    } else {
+                        None
+                    };
+                    if cs.as_ref().is_some_and(|c| c.len() != qs.len()) {
+                        return Err(line_error("measurement size mismatch".into()));
+                    }
+                    if *plain
+                        && (dest.is_none() || cs.is_some())
+                        && builder.measure(
+                            &qs,
+                            |i| cs.as_ref().map(|bits| bits[i].0),
+                            stmt,
+                            &scope,
+                            self,
+                        )
+                    {
+                        continue;
+                    }
+                    self.fixed.gates += qs.len();
+                    self.fixed.depth += 1;
+                    self.fixed_set.insert(crate::circuit::GateKind::Measure);
+                }
+                builder.finish(self, &scope);
+                continue;
+            }
+            if let Kind::Declare(d, Some(q)) = &stmt.kind {
+                // Resolve the initializer before introducing a possible shadow.
+                let qs = scope.resolve(q, true).map_err(&line_error)?;
+                let fresh = d.ty == "bit" && scope.fresh_bit(d.name);
+                if !fresh {
+                    builder.finish(self, &scope);
+                }
+                let id = stmt.span.start + 1;
+                scope.declare(d, id).map_err(&line_error)?;
+                if let Some(qs) = qs {
+                    let width = scope.register_width(d.name);
+                    if !scope.blocked.contains("measure") && width.is_some_and(|w| w != qs.len()) {
+                        return Err(line_error("measurement size mismatch".into()));
+                    }
+                    if fresh
+                        && width == Some(qs.len())
+                        && builder.measure(
+                            &qs,
+                            |i| Some(Wire(id, Index::Fixed(i))),
+                            stmt,
+                            &scope,
+                            self,
+                        )
+                    {
+                        continue;
+                    }
+                    self.fixed.gates += qs.len();
+                    self.fixed.depth += 1;
+                    self.fixed_set.insert(crate::circuit::GateKind::Measure);
+                }
+                builder.finish(self, &scope);
+                continue;
+            }
+            builder.finish(self, &scope);
             match &stmt.kind {
                 Kind::Include("stdgates.inc") if scope.standard => {
                     self.overrides.push((stmt.span.clone(), String::new()))
@@ -258,24 +400,8 @@ impl Program<'_> {
                     }
                 }
                 Kind::Constant(name, ty, s) => scope.constant(name, ty, s),
-                Kind::Declare(d, init) => {
-                    // Resolve the initializer in the enclosing environment.
-                    // The new binding can hide the measured register.
-                    let measured = match init {
-                        Some(q) => scope.resolve(q, true).map_err(&line_error)?,
-                        None => None,
-                    };
+                Kind::Declare(d, _) => {
                     let n = scope.declare(d, stmt.span.start + 1).map_err(&line_error)?;
-                    if let Some(qs) = measured {
-                        if !scope.blocked.contains("measure")
-                            && scope.register_width(d.name).is_some_and(|w| w != qs.len())
-                        {
-                            return Err(line_error("measurement size mismatch".into()));
-                        }
-                        self.fixed.gates += qs.len();
-                        self.fixed.depth += 1;
-                        self.fixed_set.insert(crate::circuit::GateKind::Measure);
-                    }
                     if global {
                         self.unresolved_widths |= n == 0 && matches!(d.ty, "qubit" | "qreg");
                         self.num_qubits = self.num_qubits.saturating_add(n)
@@ -306,25 +432,11 @@ impl Program<'_> {
                     inner.loop_variable(name);
                     self.lower(b, inner, false)?;
                 }
-                Kind::Reset(q) | Kind::Measure(q, _) => {
-                    // Keep every classical write and discarded result exactly in
-                    // place. Count native operations without changing syntax.
+                Kind::Reset(q) => {
                     if let Some(qs) = scope.resolve(q, true).map_err(&line_error)? {
-                        if let Kind::Measure(_, Some(c)) = &stmt.kind
-                            && !scope.blocked.contains("measure")
-                            && let Some(cs) = scope.resolve(c, false).map_err(&line_error)?
-                            && cs.len() != qs.len()
-                        {
-                            return Err(line_error("measurement size mismatch".into()));
-                        }
-                        let measure = matches!(stmt.kind, Kind::Measure(..));
                         self.fixed.gates += qs.len();
                         self.fixed.depth += 1;
-                        self.fixed_set.insert(if measure {
-                            crate::circuit::GateKind::Measure
-                        } else {
-                            crate::circuit::GateKind::Reset
-                        });
+                        self.fixed_set.insert(crate::circuit::GateKind::Reset);
                     }
                 }
                 _ => {}

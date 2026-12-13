@@ -3,7 +3,7 @@
 use super::{definitions, inline, scan};
 use crate::{
     circuit::{Circuit, Gate, GateSet, qubit_operands},
-    program::{Program, Region},
+    program::{Program, Readout, Region},
 };
 use std::{borrow::Cow, fmt::Write, ops::Range, path::PathBuf};
 
@@ -94,6 +94,7 @@ pub(super) fn barrier(rest: &str, regs: &Registers, line: usize) -> Result<(), S
 
 #[derive(Default)]
 pub(super) struct Block {
+    readouts: Vec<Readout>,
     spans: Vec<Range<usize>>,
     guard: Option<String>,
 }
@@ -116,6 +117,14 @@ impl Block {
         self.spans.push(span);
     }
 
+    pub fn measure(&mut self, span: Range<usize>, gates: Range<usize>) {
+        self.readouts.push(Readout {
+            statement: self.spans.len(),
+            gates,
+        });
+        self.record(span);
+    }
+
     pub fn finish(
         &mut self,
         program: &mut Program,
@@ -129,8 +138,13 @@ impl Block {
         // Compact only touched wires. A large register may be used at just
         // one index, and earlier blocks may predate later declarations.
         let mut ids = rustc_hash::FxHashMap::default();
+        let mut bits = rustc_hash::FxHashMap::default();
         let mut names = Vec::new();
         for gate in gates.iter_mut() {
+            if let Gate::measure { cbit, .. } = gate {
+                let next = bits.len() as u32;
+                *cbit = *bits.entry(*cbit).or_insert(next);
+            }
             *gate = gate.map_qubits(|id| {
                 *ids.entry(id).or_insert_with(|| {
                     let q = id as usize;
@@ -141,9 +155,10 @@ impl Block {
                 })
             });
         }
-        let mut circuit = Circuit::new(names.len());
+        let mut circuit = Circuit::with_cbits(names.len(), bits.len());
         circuit.gates = std::mem::take(gates);
         program.regions.push(Region {
+            readouts: std::mem::take(&mut self.readouts),
             legacy: Some(Emission {
                 guard: self.guard.take(),
                 library,

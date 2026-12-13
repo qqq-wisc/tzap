@@ -293,3 +293,93 @@ fn unrepresentable_folded_sum_restores_source_and_metrics() {
     assert_eq!(out.qasm, s);
     assert_eq!(out.report.output.gates, 2);
 }
+
+#[test]
+fn readout_slots_track_aliases_overwrites_and_discards() {
+    let source = "qubit[2] q; bit[6] r; let out = r[4] ++ r[0];
+        out = measure q; measure q[1]; measure q[0] -> r[0]; r[4] = measure q[1];";
+    let p = parse(source).unwrap();
+    let c = p.regions().next().unwrap();
+    assert_eq!(p.regions().len(), 1);
+    assert_eq!(c.num_cbits, 3);
+    let bits: Vec<_> = c
+        .gates()
+        .iter()
+        .map(|g| match g {
+            Gate::measure { cbit, .. } => *cbit,
+            _ => panic!("expected measure"),
+        })
+        .collect();
+    assert_eq!(bits, [0, 1, 2, 1, 0]);
+    // Untrusted adapters cannot silently change the targets, count or order.
+    for edit in 0..4 {
+        assert!(
+            p.rewrite_regions(|input| {
+                let mut gates = input.gates().to_vec();
+                match edit {
+                    0 => gates.swap(0, 1),
+                    1 => gates[0] = Gate::measure { qubit: 0, cbit: 1 },
+                    2 => {
+                        gates.pop();
+                    }
+                    _ => gates.push(gates[0].clone()),
+                }
+                Ok(tzap::circuit::Circuit::from_gates(2, 3, gates).unwrap())
+            })
+            .is_err()
+        );
+    }
+    // Even if an adapter passes the measurement sequence check, a group
+    // split by another gate cannot be printed as one broadcast.
+    let out = p
+        .rewrite_regions(|input| {
+            let mut gates = input.gates().to_vec();
+            gates.insert(1, Gate::x(1));
+            Ok(tzap::circuit::Circuit::from_gates(2, 3, gates).unwrap())
+        })
+        .unwrap();
+    assert_eq!(out.qasm, source);
+}
+
+#[test]
+fn measurements_do_not_bridge_classical_reads_or_unknown_aliases() {
+    let body = "qubit q; bit[3] b; for int i in [0:2] {
+        t q; b[i] = measure q; b[0] = measure q; tdg q;
+    }";
+    assert_eq!(parse(body).unwrap().regions().len(), 2);
+    for op in [
+        "b ^= measure q;",
+        "b = measure q; if (b) x q;",
+        "@vendor\nb = measure q;",
+        "b = measure q; b = !b;",
+        "b = measure q; barrier;",
+    ] {
+        let s = format!("qubit q; bit b; t q; {op} tdg q;");
+        assert_eq!(rewrite(&s, PassName::PhaseFoldRand), s);
+    }
+    let s = "defcal measure $0 -> bit { capture(); } bit b; t $0; b = measure $0; tdg $0;";
+    assert_eq!(rewrite(s, PassName::PhaseFoldPauli), s);
+    let s = "def read(qubit q) -> bit { t q; return measure q; tdg q; }";
+    assert_eq!(rewrite(s, PassName::PhaseFoldRand), s);
+}
+
+#[test]
+fn every_counter_assignment_starts_a_new_wire_map() {
+    // Exercise the full assignment grammar. No value analysis is needed
+    // to ensure that an assignment separates the two uses of q[i].
+    for op in [
+        "=", "+=", "-=", "*=", "/=", "&=", "|=", "~=", "^=", "<<=", ">>=", "%=", "**=",
+    ] {
+        let body = format!(
+            "qubit[4] q; for int i in {{1}} {{ h q[i]; i {op} 1; h q[i]; x q[i]; x q[i]; }}"
+        );
+        let program = parse(&body).unwrap();
+        let lengths: Vec<_> = program.regions().map(|c| c.gates().len()).collect();
+        assert_eq!(lengths, [1, 3], "{op}");
+        assert_eq!(
+            rewrite(&body, PassName::CancelGates),
+            body.replace(" x q[i]; x q[i];", ""),
+            "{op}",
+        );
+    }
+}

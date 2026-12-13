@@ -106,7 +106,6 @@ def test_boundaries(tmp_path):
         "barrier r;",
         "reset q;",
         "measure q;",
-        "b = measure r;",
         "bit temp = measure q;",
         "let alias = q;",
         "b = !b;",
@@ -321,3 +320,110 @@ def test_invalid_gate_does_not_replace_output(tmp_path, header, decl):
     optimize(
         tmp_path, header + decl + " h q[0]; h q[0]; x q[3];", error="index 3 out of"
     )
+
+
+@pytest.mark.parametrize(
+    "args", [("-O3",), ("--passes", "PhaseFoldPauli"), ("--passes", "PhaseFoldRand")]
+)
+@pytest.mark.parametrize("header", [Q2, Q3.replace("3.1", "3.0"), Q3])
+def test_readout_folds_and_guarded_overwrites(tmp_path, header, args):
+    if header == Q2:
+        declarations = "qreg data[2]; creg first[3]; creg second[2];"
+        broadcast = "measure data -> second;"
+        write = "measure data[1] -> first[2];"
+        guard = "if(second==1) measure data -> second; if(second==1) x data[1];"
+    else:
+        declarations = "qubit[2] data; bit[3] first; bit[2] second;"
+        broadcast = "second = measure data;"
+        write = "first[2] = measure data[1];"
+        guard = "if(second == 1) { second = measure data; } if(second == 1) x data[1];"
+    prefix = header + declarations
+    source = (
+        prefix + f"t data[0]; {broadcast} t data[0]; "
+        f"t data[1]; {write} tdg data[1]; {guard}"
+    )
+    out = optimize(tmp_path, source, *args)
+    assert compact(out) == compact(prefix + broadcast + "s data[0];" + write + guard)
+
+
+def test_aliases_discards_and_noncommuting_rotation(tmp_path):
+    prefix = (
+        Q3
+        + """
+        input angle[12] theta;
+        qubit[2] data;
+        bit[3] left;
+        bit[3] right;
+        let targets = right[2] ++ left[0];
+    """
+    )
+    source = (
+        prefix
+        + """
+        rz(theta) data[0]; targets = measure data; rz(-theta) data[0];
+        h data[0]; right[2] = measure data[1]; h data[0];
+        rx(theta) data[0]; measure data[0]; rx(-theta) data[0];
+        t data[1]; bit copy = measure data[1]; tdg data[1];
+        if (copy && right[2]) x data[0];
+    """
+    )
+    expected = (
+        prefix
+        + """
+        targets = measure data;
+        right[2] = measure data[1];
+        rx(theta) data[0]; measure data[0]; rx(-theta) data[0];
+        bit copy = measure data[1];
+        if (copy && right[2]) x data[0];
+    """
+    )
+    assert compact(optimize(tmp_path, source)) == compact(expected)
+
+
+def test_live_readout_in_loop(tmp_path):
+    head = Q3 + "input angle[16] a; qubit[2] q; bit[2] c;"
+    body = """
+        for int i in [0:1] {
+            rz(a) q[i]; c[i] = measure q[i]; rz(-a) q[i];
+            if (c[i]) { x q[i]; }
+            h q[i]; c[i] = measure q[i]; h q[i];
+        }
+    """
+    out = optimize(tmp_path, head + body)
+    expected = body.replace("rz(a) q[i];", "").replace("rz(-a) q[i];", "")
+    assert compact(out) == compact(head + expected)
+
+
+def test_o3_measured_channels(tmp_path, monkeypatch):
+    """Use the same independent two-qubit interpreters as the Rust suite."""
+    np = pytest.importorskip("numpy")
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[2] / "tests/python")
+    )
+    import test_qasm2_program as q2
+    import test_qasm3_feedback as q3
+
+    def compare(source, channels, inputs):
+        out = optimize(tmp_path, source)
+        for value in inputs:
+            before, after = channels(source, value), channels(out, value)
+            assert before.keys() == after.keys(), out
+            for key in before:
+                np.testing.assert_allclose(
+                    before[key], after[key], atol=1e-11, rtol=0, err_msg=out
+                )
+
+    compare(q2.OVERWRITE, q2._channels, range(4))
+    for body in q3.PROGRAMS.values():
+        compare(q3.HEADER + "input bool take;\n" + body, q3._channels, [False, True])
+
+
+def test_symbolic_fold_through_cnot_and_readout(tmp_path):
+    prefix = Q3 + "input float[64] a; qubit[2] q; bit b; "
+    middle = "cx q[0],q[1]; b = measure q[0];"
+    feedback = "if (b) x q[1];"
+    source = prefix + "rz(a) q[0]; " + middle + " rz(-a) q[0]; " + feedback
+    for args in [("-O3",), ("--passes", "PhaseFoldPauli")]:
+        assert compact(optimize(tmp_path, source, *args)) == compact(
+            prefix + middle + feedback
+        )

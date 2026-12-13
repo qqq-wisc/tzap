@@ -1,7 +1,7 @@
 //! Source-preserving optimization shared by both OpenQASM frontends.
 use crate::{
     angle_stats::NumericalReport,
-    circuit::{Circuit, GateSet},
+    circuit::{Circuit, Gate, GateSet},
     optimize::{self, Metrics, Observer, Options, Report, Silent},
     pass, qasm, qasm3,
 };
@@ -21,8 +21,19 @@ pub enum Input {
 }
 impl Input {
     pub fn classify(source: &str) -> Self {
+        Self::select(source, true)
+    }
+
+    /// Flat circuit consumers such as PBC conversion use numeric operands.
+    pub fn for_conversion(source: &str) -> Self {
+        Self::select(source, false)
+    }
+
+    fn select(source: &str, preserve_registers: bool) -> Self {
         if qasm3::is_qasm3(source) {
             Self::Program(Version::Three)
+        } else if preserve_registers && qasm::needs_classical_layout(source) {
+            Self::Program(Version::Two)
         } else {
             match qasm::parse(source) {
                 Ok(c) => Self::Flat(c),
@@ -57,7 +68,15 @@ impl Version {
     }
 }
 
+/// A measurement is one source statement, even when it lowers to several
+/// gates. Preserve the statement verbatim, including its result destination.
+pub(crate) struct Readout {
+    pub statement: usize,
+    pub gates: Range<usize>,
+}
+
 pub(crate) struct Region {
+    pub(crate) readouts: Vec<Readout>,
     pub(crate) legacy: Option<crate::qasm::Emission>,
     pub(crate) force: bool,
     pub(crate) angle_widths: std::collections::HashMap<String, u32>,
@@ -166,14 +185,20 @@ impl<'a> Program<'a> {
         let mut result = self.transform(|c| {
             let out = rewrite(c)?;
             if out.num_qubits != c.num_qubits
-                || out.num_cbits != 0
-                || out.gates().iter().any(|g| {
-                    matches!(
-                        g,
-                        crate::circuit::Gate::measure { .. } | crate::circuit::Gate::reset(_)
-                    ) || crate::circuit::qubits_of(g)
+                || out.num_cbits != c.num_cbits
+                || out
+                    .gates()
+                    .iter()
+                    .filter(|g| matches!(g, Gate::measure { .. }))
+                    .ne(c
+                        .gates()
                         .iter()
-                        .any(|&q| q as usize >= c.num_qubits)
+                        .filter(|g| matches!(g, Gate::measure { .. })))
+                || out.gates().iter().any(|g| {
+                    matches!(g, Gate::reset(_))
+                        || crate::circuit::qubits_of(g)
+                            .iter()
+                            .any(|&q| q as usize >= c.num_qubits)
                 })
             {
                 return Err(String::from("invalid region returned by backend"));
@@ -285,15 +310,52 @@ impl Region {
         if !c.gate_set().intersection(self.shadowed).is_empty() {
             return None;
         }
-        let start = self.spans[0].start;
+        // A pass may move gates across a measurement. Match the readouts in
+        // order and edit only the gate spans between them. Commit the cursor
+        // only after all checks succeed, so a failed edit rolls back cleanly.
+        let mut pos = *cursor;
+        let mut spans = &self.spans[..];
+        let mut gates = c.gates();
+        let mut start = 0;
+        for r in &self.readouts {
+            let (before, rest) = spans.split_at(r.statement - start);
+            let count = gates
+                .iter()
+                .position(|g| matches!(g, Gate::measure { .. }))?;
+            self.replace_run(source, &mut pos, before, &gates[..count], out)?;
+            gates = gates[count..].strip_prefix(&self.circuit.gates()[r.gates.clone()])?;
+            // Keep the measurement (and its comments) in the source gap.
+            spans = &rest[1..];
+            start = r.statement + 1;
+        }
+        if gates.iter().any(|g| matches!(g, Gate::measure { .. })) {
+            return None;
+        }
+        self.replace_run(source, &mut pos, spans, gates, out)?;
+        *cursor = pos;
+        Some(())
+    }
+
+    fn replace_run(
+        &self,
+        source: &str,
+        cursor: &mut usize,
+        spans: &[Range<usize>],
+        gates: &[Gate],
+        out: &mut String,
+    ) -> Option<()> {
+        if spans.is_empty() {
+            return gates.is_empty().then_some(());
+        }
+        let start = spans[0].start;
         out.push_str(&source[*cursor..start]);
-        let wrap = self.single && c.gates().len() != 1;
+        let wrap = self.single && gates.len() != 1;
         if wrap {
             out.push_str("{ ")
         }
         let mut prev = start;
         // Preserve comments, including comments inside a parameter or operand.
-        for span in &self.spans {
+        for span in spans {
             let gap = &source[prev..span.start];
             if !gap.trim().is_empty() {
                 out.push_str(gap)
@@ -325,7 +387,7 @@ impl Region {
         } else {
             ""
         };
-        for (i, gate) in c.gates().iter().enumerate() {
+        for (i, gate) in gates.iter().enumerate() {
             if i != 0 {
                 out.push('\n');
                 out.push_str(indent)

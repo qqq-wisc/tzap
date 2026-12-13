@@ -13,24 +13,67 @@ noncomputable section
 
 abbrev State (n m : Nat) := CQState n m
 abbrev Channel (n m : Nat) := State n m → State n m
-abbrev Kernel (k : Nat) := Params → Effects k 0 → Channel k 0
 
-def semantics (k : Nat) (ops : List Op) : Kernel k :=
+/-- The dense quantum and classical registers of one basic block. -/
+structure Shape where
+  qubits : Nat
+  bits : Nat
+
+abbrev Kernel (k : Shape) :=
+  Params → Effects k.qubits k.bits → Channel k.qubits k.bits
+
+def semantics (k : Shape) (ops : List Op) : Kernel k :=
   fun v fx => run v fx ops
 
-/-- One block of a possibly entangled input, holding all spectator
-indices fixed. The two indices can differ, so coherence is retained. -/
-def applyLocal (wires : List Qubit) (kernel : Kernel wires.length)
-    (params : Memory m → Params) (effects : Memory m → Effects wires.length 0) :
-    Channel n m := fun ρ w out inp =>
-  let localState : State wires.length 0 := fun _ i j =>
-    ρ w (extendB wires i out) (extendB wires j inp)
-  kernel (params w) (effects w) localState (fun _ => false)
+/-- A binding splits classical memory into the block's writable bits and
+an unchanged remainder. Parameters can depend on the remainder. Reading
+a written bit in a later expression therefore requires a new block.
+Two independent spectator basis indices retain quantum coherence. -/
+def applyLocal {σ : Type} (wires : List Qubit) (layout : Memory m ≃ Memory l × σ)
+    (kernel : Kernel ⟨wires.length, l⟩) (params : σ → Params)
+    (effects : σ → Effects wires.length l) : Channel n m := fun ρ w out inp =>
+  let (written, rest) := layout w
+  let localState : State wires.length l := fun u i j =>
+    ρ (layout.symm (u, rest)) (extendB wires i out) (extendB wires j inp)
+  kernel (params rest) (effects rest) localState written
     (restrict wires out) (restrict wires inp)
+
+/-- Classical spectator bits cannot be overwritten by a block. Each output
+block depends solely on inputs with the same spectator values. -/
+theorem applyLocal_spectators {σ : Type} (wires : List Qubit)
+    (layout : Memory m ≃ Memory l × σ) (kernel : Kernel ⟨wires.length, l⟩)
+    (params : σ → Params) (effects : σ → Effects wires.length l)
+    (ρ τ : State n m) (w : Memory m)
+    (h : ∀ u, (layout u).2 = (layout w).2 → ρ u = τ u) :
+    applyLocal wires layout kernel params effects ρ w =
+      applyLocal wires layout kernel params effects τ w := by
+  funext i j
+  have eq : ∀ u : Memory l, ρ (layout.symm (u, (layout w).2)) =
+      τ (layout.symm (u, (layout w).2)) := fun _ => h _ (by simp)
+  simp only [applyLocal, eq]
+
+/-- Give discarded outcomes private bits. Start those bits at zero and
+sum their unnormalized output blocks to recover just the visible store. -/
+def hideScratch (layout : Memory k ≃ Memory m × Memory l) (body : Channel n k) :
+    Channel n m := fun ρ w =>
+  let input : State n k := fun u =>
+    if (layout u).2 = (fun _ => false) then ρ (layout u).1 else 0
+  ∑ bits, body input (layout.symm (w, bits))
 
 /-- Classical assignment pushes probability forward, summing overwritten values. -/
 def assign (f : Memory m → Memory m) : Channel n m :=
   fun ρ w => ∑ u, if f u = w then ρ u else 0
+
+theorem assign_comp (f g : Memory m → Memory m) (ρ : State n m) :
+    assign g (assign f ρ) = assign (g ∘ f) ρ := by
+  funext w
+  have distribute (v : Memory m) :
+      (if g v = w then ∑ u, if f u = v then ρ u else 0 else 0) =
+      ∑ u, if f u = v then (if g v = w then ρ u else 0) else 0 := by
+    by_cases h : g v = w <;> simp [h]
+  simp only [assign, distribute]
+  rw [Finset.sum_comm]
+  simp
 
 def selectMem (p : Memory m → Bool) (b : Bool) : Channel n m :=
   fun ρ w => if p w = b then ρ w else 0
@@ -65,12 +108,23 @@ def forEach (body : Transformer n m) (k : Cont n m) :
     let rest := forEach body k bs
     body { k with next := rest, onBreak := k.next, onContinue := rest } ∘ assign bind
 
-variable {ι : Type} {width : ι → Nat}
+/-- Both fallthrough and continue enter the remaining iterations through
+this channel. Rebinding the counter erases a write to its previous value
+when the next binding overwrites it, for any incoming joint state. -/
+theorem forEach_rebind (body : Transformer n m) (k : Cont n m)
+    (bind update : Memory m → Memory m) (bs : List (Memory m → Memory m))
+    (h : ∀ w, bind (update w) = bind w) (ρ : State n m) :
+    forEach body k (bind :: bs) (assign update ρ) =
+    forEach body k (bind :: bs) ρ := by
+  have eq : bind ∘ update = bind := funext h
+  simp only [forEach, Function.comp_apply, assign_comp, eq]
+
+variable {ι : Type} {width : ι → Shape}
 
 /-- A location's binding selects its qubits and actual parameter values.
 It has access only to the local channel, never to the optimized syntax.
 Use applyLocal for a concrete register binding. -/
-inductive Stmt (width : ι → Nat) (n m : Nat) where
+inductive Stmt (width : ι → Shape) (n m : Nat) where
   | skip
   | barrier
   | region (i : ι) (bind : Kernel (width i) → Channel n m)
@@ -97,7 +151,7 @@ def Stmt.guarded (bits : List (Fin m)) (value : Nat) (body : Stmt width n m) :
     Stmt width n m :=
   .ite (equals bits value) body .skip
 
-abbrev Library (width : ι → Nat) := (i : ι) → Kernel (width i)
+abbrev Library (width : ι → Shape) := (i : ι) → Kernel (width i)
 
 def interp (lib : Library width) (fuel : Nat) : Stmt width n m → Transformer n m
   | .skip | .barrier => fun k => k.next
@@ -118,13 +172,13 @@ def interp (lib : Library width) (fuel : Nat) : Stmt width n m → Transformer n
 def execute (lib : Library width) (s : Stmt width n m) (fuel : Nat) : Channel n m :=
   interp lib fuel s ⟨id, id, id, id, id⟩
 
-def link (width : ι → Nat) (code : ι → List Op) : Library width :=
+def link (width : ι → Shape) (code : ι → List Op) : Library width :=
   fun i => semantics (width i) (code i)
 
 /-- Substitution under arbitrary classical control, including nonterminating
 loops. This implies equality after any common limit of the approximations. -/
 theorem replace_regions (s : Stmt width n m) {before after : ι → List Op}
-    (h : ∀ i v (fx : Effects (width i) 0), run v fx (after i) = run v fx (before i)) :
+    (h : ∀ i v (fx : Effects (width i).qubits (width i).bits), run v fx (after i) = run v fx (before i)) :
     execute (link width after) s = execute (link width before) s := by
   have he : link width after = link width before := by
     funext i v fx
@@ -132,30 +186,30 @@ theorem replace_regions (s : Stmt width n m) {before after : ι → List Op}
   rw [he]
 
 theorem phaseFoldPauli_correct (s : Stmt width n m) (code : ι → List Op) :
-    execute (link width (fun i => fold (width i) (code i))) s =
+    execute (link width (fun i => fold (width i).qubits (code i))) s =
     execute (link width code) s :=
   replace_regions s (fun i v fx => fold_correct v fx (code i))
 
 /-- Bridge from existing checked circuit passes to a subinterval of an
 open region with arbitrary preceding and following parameterized operations. -/
-theorem native_window {a b : Circuit k 0} (h : a.Equivalent b) (pre post : List Op) :
-    semantics k (pre ++ a.raw.gates.map Op.gate ++ post) =
-    semantics k (pre ++ b.raw.gates.map Op.gate ++ post) := by
+theorem native_window {a b : Circuit k l} (h : a.Equivalent b) (pre post : List Op) :
+    semantics ⟨k,l⟩ (pre ++ a.raw.gates.map Op.gate ++ post) =
+    semantics ⟨k,l⟩ (pre ++ b.raw.gates.map Op.gate ++ post) := by
   funext v fx ρ
   simp only [semantics, run_append, run_gates, h _]
 
-theorem pass_window (p : Pass) (c : Circuit k 0) (pre post : List Op) :
-    semantics k (pre ++ (p.run c).raw.gates.map Op.gate ++ post) =
-    semantics k (pre ++ c.raw.gates.map Op.gate ++ post) :=
+theorem pass_window (p : Pass) (c : Circuit k l) (pre post : List Op) :
+    semantics ⟨k,l⟩ (pre ++ (p.run c).raw.gates.map Op.gate ++ post) =
+    semantics ⟨k,l⟩ (pre ++ c.raw.gates.map Op.gate ++ post) :=
   native_window (p.correct c) pre post
 
 /-- A sampled native rewrite can occur inside any enclosing semantics
 that uses the channel, including a loop with unbounded visits. -/
-theorem randomized_window {α : Type} (p : RandPass) (c : Circuit k 0)
-    (pre post : List Op) (context : Kernel k → α) :
+theorem randomized_window {α : Type} (p : RandPass) (c : Circuit k l)
+    (pre post : List Op) (context : Kernel ⟨k,l⟩ → α) :
     (p.dist c).toOuterMeasure {s |
-      context (semantics k (pre ++ (p.run c s).raw.gates.map Op.gate ++ post)) ≠
-      context (semantics k (pre ++ c.raw.gates.map Op.gate ++ post))} ≤ p.error c := by
+      context (semantics ⟨k,l⟩ (pre ++ (p.run c s).raw.gates.map Op.gate ++ post)) ≠
+      context (semantics ⟨k,l⟩ (pre ++ c.raw.gates.map Op.gate ++ post))} ≤ p.error c := by
   refine le_trans (MeasureTheory.measure_mono ?_) (p.correct c)
   intro s h he
   exact h (congrArg context (native_window he pre post))

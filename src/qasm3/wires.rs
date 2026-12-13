@@ -142,6 +142,14 @@ impl<'a> Scope<'a> {
         Ok(if quantum { width } else { 0 })
     }
 
+    // Moving a gate past a declaration must not change name resolution.
+    pub fn fresh_bit(&self, name: &str) -> bool {
+        !self.storage.contains_key(name)
+            && !self.blocked.contains(name)
+            && !matches!(name, "pi" | "π" | "tau" | "τ")
+            && super::operation::signature(name).is_none()
+    }
+
     pub fn register_width(&self, name: &str) -> Option<usize> {
         self.registers.get(name).map(|r| r.width)
     }

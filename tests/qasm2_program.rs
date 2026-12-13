@@ -280,3 +280,27 @@ fn comment_text_cannot_change_the_dialect_or_expose_a_false_block_comment() {
     let s = "OPENQASM 2.0; qreg q[1]; gate f a { barrier a,a; } f q;";
     assert_eq!(o3(s), s);
 }
+
+#[test]
+fn named_cregs_keep_order_width_and_targets_across_folds() {
+    let prefix =
+        "OPENQASM 2.0; include \"qelib1.inc\"; qreg data[2]; creg first[3]; creg second[2]; ";
+    let core = "t data[0]; measure data -> second; t data[0]; x data[1]; measure data[0] -> first[2]; x data[1];";
+    for suffix in [
+        "",
+        " if(second==1) measure data -> second; if(second==1) x data[1];",
+    ] {
+        let source = format!("{prefix}{core}{suffix}");
+        let out = o3(&source);
+        let expected = format!(
+            "{prefix} measure data -> second; s data[0]; measure data[0] -> first[2]; {suffix}"
+        );
+        assert_eq!(
+            out.split_whitespace().collect::<Vec<_>>(),
+            expected.split_whitespace().collect::<Vec<_>>()
+        );
+        let p = parse_program(&source).unwrap();
+        let c = p.regions().next().unwrap();
+        assert_eq!((c.num_cbits, c.gates().len()), (3, 7));
+    }
+}

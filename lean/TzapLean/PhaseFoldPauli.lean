@@ -150,13 +150,80 @@ theorem rotations_commute (v : Params) (fx : Effects n m) (p q : Axis) (a b : An
   simp only [act, ← conj_mul, ht]
   rfl
 
+/-- Spectral projectors of Z. Commuting with Z suffices for *both*
+outcomes, including when the destination overwrites a live bit. -/
+private theorem z_projector (q : Nat) (hq : q < n) (b : Bool) :
+    proj n q b = (2⁻¹ : ℂ) • ((1 : Density n) +
+      (if b then -(Axis.z q).mat n else (Axis.z q).mat n)) := by
+  simp only [Axis.mat, Axis.word, unitary_cons, unitary_nil, Matrix.one_mul,
+    gateUnitary, ep_one, embed1_diag2_eq_phaseMatrix _ _ q hq]
+  funext i j
+  by_cases h : i = j
+  · subst i; cases b <;> cases hb : j.get q <;>
+      norm_num [proj, phaseMatrix, Matrix.one_apply, hb]
+  · cases b <;> simp [proj, phaseMatrix, h]
+
+def crosses (n : Nat) (p : Axis) : Gate → Bool
+  | .measure q _ => decide (q < n) &&
+    check n (p.word ++ [.z q]) ([.z q] ++ p.word) false
+  | _ => false
+
+theorem crosses_sound (v : Params) (fx : Effects n m) (p : Axis) (a : Angle) (g : Gate)
+    (h : crosses n p g) (ρ : CQState n m) :
+    act v fx (.gate g) (act v fx (.rotation p a) ρ) =
+    act v fx (.rotation p a) (act v fx (.gate g) ρ) := by
+  cases g <;> try contradiction
+  rename_i q c
+  simp only [crosses, Bool.and_eq_true, decide_eq_true_eq] at h
+  have hz : (Axis.z q).mat n * p.mat n = p.mat n * (Axis.z q).mat n := by
+    simpa only [Axis.mat, Axis.word, unitary_append, Bool.false_eq_true, ↓reduceIte]
+      using check_sound h.2
+  have hc : ∀ b, proj n q b * rot (p.mat n) (a.eval v) =
+      rot (p.mat n) (a.eval v) * proj n q b := by
+    intro b
+    have hp : proj n q b * p.mat n = p.mat n * proj n q b := by
+      rw [z_projector q h.1]
+      cases b <;> simp [Matrix.mul_add, Matrix.add_mul, hz]
+    exact transport _ _ _ false hp _
+  simp only [act]
+  funext w
+  by_cases hbit : c < m
+  · rw [step_measure_of_lt _ _ hbit, step_measure_of_lt _ _ hbit]
+    simp only [← conj_add, conj_comm (hc _)]
+  · rw [step_measure_of_ge _ _ hbit, step_measure_of_ge _ _ hbit, conj_sum]
+    exact Finset.sum_congr rfl fun b _ => conj_comm (hc b) _
+
+/-- At a measurement the preceding unitary interval must return the
+generator to the same axis. This includes gates on disjoint wires. -/
+private def preservesAxis (n : Nat) (p : Axis) (mid : List Gate) : Bool :=
+  mid.isEmpty || ((mid.all Gate.isUnitary) && check n (p.word ++ mid) (mid ++ p.word) false)
+
+private theorem preservesAxis_sound (v : Params) (fx : Effects n m) (p : Axis) (a : Angle)
+    (mid : List Gate) (h : preservesAxis n p mid) (ρ : CQState n m) :
+    denote mid (act v fx (.rotation p a) ρ) =
+    act v fx (.rotation p a) (denote mid ρ) := by
+  simp only [preservesAxis, Bool.or_eq_true, Bool.and_eq_true, List.isEmpty_iff,
+    List.all_eq_true] at h
+  rcases h with rfl | ⟨hu, hc⟩
+  · simp [denote_nil]
+  have ht : unitary n mid * p.mat n = p.mat n * unitary n mid := by
+    simpa [Axis.mat, unitary_append] using check_sound hc
+  have hr := transport (p.mat n) (p.mat n) (unitary n mid) false ht (a.eval v)
+  funext w
+  simp only [denote_eq_conj_unitary mid hu, act, ← conj_mul, hr]
+  rfl
+
 def seek (n : Nat) (p : Axis) (a : Angle) (mid : List Gate) : Nat → List Op → Option (List Op)
   | 0, _ | _, [] => none
   | fuel+1, op :: rest =>
     match attempt n p a mid op with
     | some out => some (out ++ rest)
     | none => match op with
-      | .gate g => if g.isUnitary then seek n p a (mid ++ [g]) fuel rest else none
+      | .gate g =>
+        if g.isUnitary then seek n p a (mid ++ [g]) fuel rest
+        else if crosses n p g ∧ preservesAxis n p mid then
+          (seek n p a [] fuel rest).map (fun ys => mid.map Op.gate ++ op :: ys)
+        else none
       | .rotation q _ =>
         if mid = [] ∧ check n (p.word ++ q.word) (q.word ++ p.word) false then
           (seek n p a [] fuel rest).map (op :: ·)
@@ -184,7 +251,12 @@ theorem seek_sound (v : Params) (fx : Effects n m) {p a mid fuel ops out}
           simp only [seek, he] at h
           split at h
           · simpa [denote_append, run, act] using ih h ρ
-          · contradiction
+          · split at h
+            · rename_i hc
+              obtain ⟨ys, hys, rfl⟩ := Option.map_eq_some_iff.mp h
+              rw [run_append, run_gates, preservesAxis_sound v fx p a mid hc.2]
+              simp only [run, ih hys, denote_nil, crosses_sound v fx p a g hc.1]
+            · contradiction
         | rotation q b =>
           simp only [seek, he] at h
           split at h

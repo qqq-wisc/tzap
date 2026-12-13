@@ -44,7 +44,6 @@ fn a_pass_can_cancel_on_each_side_but_never_across_a_boundary() {
         "reset r;",
         "measure q;",
         "b = measure q;",
-        "measure r -> b;",
         "bit copy = measure q;",
         "int v = n;",
         "const int k = 3;",
@@ -293,4 +292,49 @@ fn expanding_a_single_statement_preserves_the_dangling_else() {
         ),
         &["--decompose-cz"],
     );
+}
+
+#[test]
+fn readouts_and_live_classical_bits_survive_cross_measurement_folds() {
+    for readout in [
+        "measure q;",
+        "b = measure q;",
+        "measure q -> b;",
+        "bit temp = measure q;",
+        "b /* keep */ = measure q;",
+    ] {
+        check(
+            &format!("qubit q; bit b; t q; {readout} t q; if (b) x q;"),
+            &format!("qubit q; bit b;  {readout} s q; if (b) x q;"),
+        );
+    }
+    check(
+        "qubit q; qubit r; bit b; x q; measure r -> b; x q;",
+        "qubit q; qubit r; bit b;  measure r -> b; ",
+    );
+    check(
+        "qubit q; bit b; t q; b = measure q; tdg q; x q; b = measure q; x q;",
+        "qubit q; bit b;  b = measure q; x q; b = measure q; x q;",
+    );
+}
+
+#[test]
+fn counter_and_angle_updates_preserve_the_side_of_each_use() {
+    let body = "qubit[2] q; bit[2] bits; float[64] theta = 0.25;
+for int i in [0:1] {
+    h q[i]; i = 1 - i; h q[i];
+    t q[i]; bits[i] = measure q[i]; tdg q[i];
+    if (bits[i]) { i ^= 1; } else { bits[i] ^= 1; }
+    rz(theta) q[i]; theta += 0.125; rz(-theta) q[i];
+    for int i in {1, 0} { x q[i]; i ^= 1; x q[i]; if (bits[i]) break; }
+    x q[i]; i ^= 1; x q[i];
+}";
+    let expected = body.replace(
+        "\n    t q[i]; bits[i] = measure q[i]; tdg q[i];",
+        " bits[i] = measure q[i]; ",
+    );
+    for version in ["3.0", "3.1"] {
+        let head = format!("OPENQASM {version};\ninclude \"stdgates.inc\";\n");
+        check_cli(&format!("{head}{body}"), &format!("{head}{expected}"), &[]);
+    }
 }
