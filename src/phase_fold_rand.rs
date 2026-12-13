@@ -1,35 +1,26 @@
-use crate::angle::Angle;
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-
 use rustc_hash::FxHashMap;
 
-use crate::angle::AngleContext;
+use crate::angle::{Angle, AngleContext};
 use crate::circuit::{Circuit, Gate, Qubit};
 use crate::pass::{Pass, PassState};
 
 /// A random evaluation of a Boolean polynomial in GF(2^128), together with
 /// an upper bound on its total degree. Addition is XOR; multiplication is
 /// carry-less multiplication modulo x^128 + x^7 + x^2 + x + 1.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Fingerprint {
     value: u128,
     degree: u64,
+    // Zero means uninitialized. A region boundary invalidates all wires at once.
+    region: usize,
 }
 
 const FIELD_ONE: u128 = 1;
-/// Keeps the Schwartz–Zippel false-match bound at or below 2^-96 for each
-/// comparison in the 128-bit field.
+/// With independent uniform samples, Schwartz–Zippel bounds the probability
+/// of each false polynomial equality by 2^32 / 2^128 = 2^-96. Comparing up
+/// to complement tests two equalities (difference zero or one). A whole
+/// run must account for all candidate pairs and constant tests.
 const MAX_TRACKED_DEGREE: u64 = 1 << 32;
-
-fn fresh_fingerprint() -> Fingerprint {
-    let hi = RandomState::new().build_hasher().finish() as u128;
-    let lo = RandomState::new().build_hasher().finish() as u128;
-    Fingerprint {
-        value: (hi << 64) | lo,
-        degree: 1,
-    }
-}
 
 fn canonical_fingerprint(value: u128) -> (u128, bool) {
     let complement = value ^ FIELD_ONE;
@@ -67,9 +58,9 @@ struct LivePhase {
 /// Merges T/Rz gates that act on the same Boolean polynomial using random
 /// 128-bit field evaluations rather than exact symbolic expressions. CNOT
 /// remains linear; CCX multiplies its control fingerprints and introduces
-/// nonlinear terms. The tracked degree bounds a false match by
-/// `degree / 2^128`; tracking restarts conservatively before that bound becomes
-/// too weak.
+/// nonlinear terms. Assuming independent uniform OS samples, the tracked
+/// degree bounds each false polynomial equality by `degree / 2^128`.
+/// If the OS cannot supply randomness, this pass returns its input unchanged.
 pub struct PhaseFoldRand;
 
 impl Pass for PhaseFoldRand {
@@ -89,8 +80,43 @@ pub fn phase_fold_rand(circuit: &Circuit) -> Circuit {
     phase_fold_rand_with_context(circuit, &mut PassState::default().angles)
 }
 fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Circuit {
-    let n = circuit.num_qubits;
-    let mut qubits: Vec<Fingerprint> = (0..n).map(|_| fresh_fingerprint()).collect();
+    fold_with_entropy(circuit, ctx, getrandom::fill)
+}
+
+const TAG_BATCH: usize = 64;
+
+fn fold_with_entropy<E>(
+    circuit: &Circuit,
+    ctx: &mut AngleContext,
+    mut fill: impl FnMut(&mut [u8]) -> Result<(), E>,
+) -> Circuit {
+    // Amortize OS calls without deriving any tags from a shared hash key.
+    // Each new variable consumes a disjoint 16-byte sample, even after a
+    // region boundary. Never use a partial batch if the OS reports failure.
+    let mut batch = [[0; 16]; TAG_BATCH];
+    let mut remaining = 0;
+    try_fold(circuit, ctx, |region| {
+        if remaining == 0 {
+            remaining = circuit.gates.len().clamp(1, TAG_BATCH);
+            fill(batch[..remaining].as_flattened_mut()).ok()?;
+        }
+        remaining -= 1;
+        Some(Fingerprint {
+            value: u128::from_ne_bytes(batch[remaining]),
+            degree: 1,
+            region,
+        })
+    })
+    .unwrap_or_else(|| circuit.clone())
+}
+
+fn try_fold(
+    circuit: &Circuit,
+    ctx: &mut AngleContext,
+    mut fresh: impl FnMut(usize) -> Option<Fingerprint>,
+) -> Option<Circuit> {
+    let mut region = 1;
+    let mut qubits = vec![Fingerprint::default(); circuit.num_qubits];
 
     let mut live: Vec<LivePhase> = Vec::new();
     let mut fingerprint_to_group: FxHashMap<u128, usize> = FxHashMap::default();
@@ -98,9 +124,18 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
     let mut emit_at: Vec<Option<(Qubit, Angle)>> = vec![None; circuit.gates.len()];
 
     for (idx, gate) in circuit.gates.iter().enumerate() {
+        // Sample lazily so a broadcast of unsupported gates does not draw
+        // a full register of random tags for every individual gate.
+        let mut read = |q: Qubit| {
+            let wire = &mut qubits[q as usize];
+            if wire.region != region {
+                *wire = fresh(region)?;
+            }
+            Some(*wire)
+        };
         match gate {
             Gate::t(q) => record_int(
-                &qubits,
+                read(*q)?.value,
                 *q,
                 1,
                 idx,
@@ -110,7 +145,7 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
                 ctx,
             ),
             Gate::tdg(q) => record_int(
-                &qubits,
+                read(*q)?.value,
                 *q,
                 7,
                 idx,
@@ -120,7 +155,7 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
                 ctx,
             ),
             Gate::s(q) => record_int(
-                &qubits,
+                read(*q)?.value,
                 *q,
                 2,
                 idx,
@@ -130,7 +165,7 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
                 ctx,
             ),
             Gate::sdg(q) => record_int(
-                &qubits,
+                read(*q)?.value,
                 *q,
                 6,
                 idx,
@@ -140,7 +175,7 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
                 ctx,
             ),
             Gate::z(q) => record_int(
-                &qubits,
+                read(*q)?.value,
                 *q,
                 4,
                 idx,
@@ -150,7 +185,7 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
                 ctx,
             ),
             Gate::rz(theta, q) => record_angle(
-                &qubits,
+                read(*q)?.value,
                 *q,
                 theta.clone(),
                 idx,
@@ -160,7 +195,7 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
                 ctx,
             ),
             Gate::p(theta, q) if theta.has_symbols() => record_angle(
-                &qubits,
+                read(*q)?.value,
                 *q,
                 theta.clone(),
                 idx,
@@ -186,21 +221,22 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
                 // Native transfer rules are separate work. End the current
                 // phase-analysis region and retain this operation verbatim.
                 fingerprint_to_group.clear();
-                for value in &mut qubits {
-                    *value = fresh_fingerprint();
-                }
+                region += 1;
             }
             Gate::h(q) => {
-                qubits[*q as usize] = fresh_fingerprint();
+                qubits[*q as usize] = Fingerprint::default();
             }
             Gate::x(q) => {
-                qubits[*q as usize].value ^= FIELD_ONE;
+                let mut wire = read(*q)?;
+                wire.value ^= FIELD_ONE;
+                qubits[*q as usize] = wire;
             }
             Gate::cnot { control, target } => {
-                let control = qubits[*control as usize];
-                let target = &mut qubits[*target as usize];
-                target.value ^= control.value;
-                target.degree = target.degree.max(control.degree);
+                let control = read(*control)?;
+                let mut wire = read(*target)?;
+                wire.value ^= control.value;
+                wire.degree = wire.degree.max(control.degree);
+                qubits[*target as usize] = wire;
             }
             Gate::cz { .. } | Gate::ccz { .. } => {
                 // CZ and CCZ are diagonal: they change phase but leave the tracked
@@ -212,20 +248,21 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
                 control2,
                 target,
             } => {
-                let left = qubits[*control1 as usize];
-                let right = qubits[*control2 as usize];
-                let target_state = qubits[*target as usize];
+                let left = read(*control1)?;
+                let right = read(*control2)?;
+                let target_state = read(*target)?;
                 qubits[*target as usize] = match left.degree.checked_add(right.degree) {
                     Some(product_degree) if product_degree <= MAX_TRACKED_DEGREE => Fingerprint {
                         value: target_state.value ^ field_mul(left.value, right.value),
                         degree: target_state.degree.max(product_degree),
+                        region,
                     },
                     // At extreme degree the Schwartz–Zippel collision bound is
                     // no longer useful. Treat the target's current Boolean
                     // function as a new opaque variable: subsequent equalities
                     // remain sound, while relationships to its old value are
                     // deliberately forgotten.
-                    _ => fresh_fingerprint(),
+                    _ => fresh(region)?,
                 };
             }
             Gate::measure { .. } => {
@@ -239,6 +276,7 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
                 qubits[*qubit as usize] = Fingerprint {
                     value: 0,
                     degree: 0,
+                    region,
                 };
             }
         }
@@ -273,12 +311,12 @@ fn phase_fold_rand_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Ci
         }
     }
 
-    output
+    Some(output)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn record_int(
-    qubits: &[Fingerprint],
+    value: u128,
     q: Qubit,
     k: u8,
     idx: usize,
@@ -287,11 +325,11 @@ fn record_int(
     skip: &mut [bool],
     ctx: &mut AngleContext,
 ) {
-    record_angle(qubits, q, Angle::turns(k), idx, live, groups, skip, ctx);
+    record_angle(value, q, Angle::turns(k), idx, live, groups, skip, ctx);
 }
 #[allow(clippy::too_many_arguments)]
 fn record_angle(
-    qubits: &[Fingerprint],
+    value: u128,
     q: Qubit,
     angle: Angle,
     idx: usize,
@@ -300,7 +338,6 @@ fn record_angle(
     skip: &mut [bool],
     ctx: &mut AngleContext,
 ) {
-    let value = qubits[q as usize].value;
     if value == 0 || value == FIELD_ONE {
         skip[idx] = true;
         return;
@@ -349,22 +386,112 @@ mod tests {
         // Equal sketches are not a proof of equal Boolean functions. This
         // controlled collision documents why numerical exactness alone is
         // not an unconditional correctness guarantee for this pass.
-        let qubits = [Fingerprint {
-            value: 2,
-            degree: 1,
-        }; 2];
-        let mut live = Vec::new();
-        let mut groups = FxHashMap::default();
-        let mut skip = [false; 2];
-        let ctx = &mut AngleContext::default();
-        record_int(&qubits, 0, 1, 0, &mut live, &mut groups, &mut skip, ctx);
-        record_int(&qubits, 1, 1, 1, &mut live, &mut groups, &mut skip, ctx);
-        assert!(skip[0]);
         let mut input = Circuit::new(2);
         input.gates = vec![Gate::t(0), Gate::t(1)];
-        let mut output = Circuit::new(2);
-        live[0].angle.emit(&mut output, live[0].qubit);
+        let output = fold_with_entropy(&input, &mut AngleContext::default(), |bytes| {
+            bytes.fill(2);
+            Ok::<_, ()>(())
+        });
+        assert_eq!(output.gates, [Gate::s(1)]);
         assert!(!circuits_equiv(&input, &output, 1e-12));
+    }
+
+    #[test]
+    fn independent_wires_consume_distinct_samples_across_batches() {
+        let mut input = Circuit::new(TAG_BATCH + 1);
+        input.gates = (0..=TAG_BATCH as Qubit).map(Gate::t).collect();
+        let mut batches = 0;
+        let mut tag = 2u128;
+        let output = fold_with_entropy(&input, &mut AngleContext::default(), |bytes| {
+            batches += 1;
+            for sample in bytes.chunks_exact_mut(16) {
+                // Differ only in the high half. Reusing a sample or dropping
+                // those bits would combine phases on independent wires.
+                sample.copy_from_slice(&tag.to_ne_bytes());
+                tag += 1 << 64;
+            }
+            Ok::<_, ()>(())
+        });
+        assert_eq!(batches, 2);
+        assert_eq!(output.gates, input.gates);
+    }
+
+    #[test]
+    fn failed_entropy_read_discards_all_rewrites_and_preserves_measurements() {
+        let mut input = Circuit::with_cbits(TAG_BATCH + 1, 4);
+        input.gates = vec![
+            Gate::t(0),
+            Gate::measure { qubit: 0, cbit: 3 },
+            Gate::tdg(0),
+        ];
+        input.gates.extend((1..=TAG_BATCH as Qubit).map(Gate::t));
+        for fail_at in [1, 2] {
+            let mut calls = 0;
+            let output = fold_with_entropy(&input, &mut AngleContext::default(), |bytes| {
+                calls += 1;
+                if calls == fail_at {
+                    bytes[..8].fill(0);
+                    return Err(());
+                }
+                for (i, sample) in bytes.chunks_exact_mut(16).enumerate() {
+                    sample.copy_from_slice(&(2 * (i as u128 + 1)).to_ne_bytes());
+                }
+                Ok(())
+            });
+            assert_eq!(calls, fail_at);
+            assert_eq!(output.num_qubits, input.num_qubits);
+            assert_eq!(output.num_cbits, input.num_cbits);
+            assert_eq!(output.gates, input.gates);
+        }
+    }
+
+    #[test]
+    fn lazy_sampling_forgets_old_values_at_h_and_region_boundaries() {
+        let mut input = Circuit::new(2);
+        input.gates = vec![
+            Gate::t(0),
+            Gate::h(0),
+            Gate::tdg(0),
+            Gate::reset(1),
+            Gate::t(1),
+            Gate::swap(0, 1),
+            Gate::t(1),
+            Gate::t(1),
+        ];
+        let mut samples = 0;
+        let output = try_fold(&input, &mut AngleContext::default(), |region| {
+            samples += 1;
+            Some(Fingerprint {
+                value: 2 * samples,
+                degree: 1,
+                region,
+            })
+        })
+        .unwrap();
+        assert_eq!(samples, 3);
+        assert_eq!(
+            output.gates,
+            [
+                Gate::t(0),
+                Gate::h(0),
+                Gate::tdg(0),
+                Gate::reset(1),
+                Gate::swap(0, 1),
+                Gate::s(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn unsupported_broadcast_needs_no_tags() {
+        let mut input = Circuit::new(4096);
+        input.gates = (0..4096).map(Gate::y).collect();
+        let output = fold_with_entropy(
+            &input,
+            &mut AngleContext::default(),
+            |_| -> Result<(), ()> { panic!("unused wires should never be sampled") },
+        );
+        assert_eq!(output.gates, input.gates);
     }
 
     fn count_gates(c: &Circuit) -> usize {

@@ -357,8 +357,16 @@ than assigned an implicit T cost.
 `Report::numerical` records resource-limited folds, randomized matching,
 certified syntheses and their outward-summed error bounds. Legacy preserved-source,
 numeric-fallback and rounded/nonfinite-fold fields remain present and are zero
-under the `exact_symbolic` input policy. `PhaseFoldRand` uses randomized Boolean
-matching with its existing collision bound, independently of exact angle arithmetic.
+under the `exact_symbolic` input policy.
+
+`PhaseFoldRand` tests Boolean expressions by evaluating their polynomials in
+GF(2¹²⁸). Each new variable gets 16 fresh bytes from the operating system.
+If a read fails, the pass returns its input unchanged. Assuming independent
+uniform samples, a nonzero polynomial of degree at most 2³² evaluates to zero
+with probability at most 2⁻⁹⁶. This bound covers one equality. Matching up to
+complement tests two equalities, and a run must account for all candidate
+pairs and constant tests across all passes. Exact angle arithmetic does not
+eliminate this risk.
 
 Explicit `DecomposeRotations` requests permit approximation of complete symbolic
 input angles. An integer interval evaluator bounds target conversion and reduction;
@@ -445,9 +453,10 @@ Every optimization level runs `PhaseFoldPauli` right after `PhaseFoldRand`:
 `PhaseFoldRand` also merges S, S† and Z phases, and `PhaseFoldPauli` then finds
 the folds across H. It handles every gate kind, and also runs
 independently on the original circuit. The CLI equivalent for the combined
-pipeline is `--passes CancelGates,PhaseFoldRand,PhaseFoldPauli`. Axis equality is exact;
-random fingerprints only locate possible matches, and intervening commutation
-is checked exactly. Arbitrary Rz angles use exact symbolic addition. Rz angles
+pipeline is `--passes CancelGates,PhaseFoldRand,PhaseFoldPauli`. In
+`PhaseFoldPauli`, fingerprints only locate possible matches. The pass checks
+axis equality and intervening commutation exactly. Arbitrary Rz angles use
+exact symbolic addition. Rz angles
 close to a Clifford+T angle are not rounded to it.
 
 ### Running passes
