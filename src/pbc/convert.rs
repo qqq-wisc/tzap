@@ -142,49 +142,6 @@ type Terms = SmallVec<[Gate; 12]>;
 fn pbc_terms(gate: &Gate) -> Option<Terms> {
     let mut terms = Terms::new();
     match gate {
-        Gate::y(q) => terms.extend([Gate::z(*q), Gate::x(*q)]),
-        Gate::sx(q) => terms.extend([Gate::h(*q), Gate::s(*q), Gate::h(*q)]),
-        // S·X·S† = Y on the target.
-        Gate::cy { control, target } => terms.extend([
-            Gate::sdg(*target),
-            Gate::cnot {
-                control: *control,
-                target: *target,
-            },
-            Gate::s(*target),
-        ]),
-        Gate::ch { control, target } => {
-            // H = Ry(pi/4) Z Ry(-pi/4). Conjugate CZ on the target only.
-            let q = *target;
-            terms.extend([
-                Gate::sdg(q),
-                Gate::h(q),
-                Gate::tdg(q),
-                Gate::h(q),
-                Gate::s(q),
-                Gate::cz {
-                    control: *control,
-                    target: q,
-                },
-                Gate::sdg(q),
-                Gate::h(q),
-                Gate::t(q),
-                Gate::h(q),
-                Gate::s(q),
-            ]);
-        }
-        Gate::cswap {
-            control,
-            first,
-            second,
-        } => {
-            terms.extend(crate::decompose::cswap_terms(*control, *first, *second));
-        }
-        Gate::swap(a, b) => {
-            for (control, target) in [(*a, *b), (*b, *a), (*a, *b)] {
-                terms.push(Gate::cnot { control, target });
-            }
-        }
         Gate::rz(a, q) | Gate::p(a, q) | Gate::rx(a, q) | Gate::ry(a, q) => {
             quarter_turn(gate, a, *q, false, &mut terms)?;
         }
@@ -197,7 +154,7 @@ fn pbc_terms(gate: &Gate) -> Option<Terms> {
                 }
             }
         }
-        _ => return None,
+        _ => return crate::decompose::fixed_terms(gate),
     }
     Some(terms)
 }

@@ -312,3 +312,32 @@ def test_native_gate_adapter_equivalence(adapter, theta, level, gate):
         },
     )
     assert qcec.verify(original, optimized).equivalence in ACCEPTED
+
+
+@pytest.mark.qcec
+@pytest.mark.parametrize("keep", [False, True])
+@pytest.mark.parametrize("seed", SEEDS)
+def test_clifford_t_mixed_exact_circuits(seed, keep):
+    """Compare full unitaries after the OpenQASM 2 adapter round trip."""
+    rng = random.Random(seed + 972)
+    width = 3 + seed % 4
+    original = QuantumCircuit(width)
+    for _ in range(12):
+        a, b, c = rng.sample(range(width), 3)
+        rng.choice((original.h, original.sx, original.y, original.tdg))(a)
+        rng.choice((original.cx, original.cz, original.ch, original.cy, original.swap))(
+            a, b
+        )
+        rng.choice((original.ccx, original.ccz, original.cswap))(c, a, b)
+    result = optimize_qiskit(
+        original,
+        level="O3",
+        to_clifford_t=True,
+        keep_ccx=keep,
+        superopt_murm_entries=512,
+    )
+    basis = {"h", "x", "z", "s", "sdg", "t", "tdg", "cx"}
+    if keep:
+        basis.update(("ccx", "ccz"))
+    assert set(result.count_ops()) <= basis
+    assert qcec.verify(original, result).equivalence in ACCEPTED

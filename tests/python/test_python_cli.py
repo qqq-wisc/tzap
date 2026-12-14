@@ -209,6 +209,8 @@ def test_main_forwards_every_optimizer_flag(monkeypatch, tmp_path, rotation_flag
             "include_paths": [str(tmp_path), "gates"],
             "decompose_cz": True,
             "decompose_ccx": True,
+            "to_clifford_t": False,
+            "keep_ccx": False,
             "superopt_gates": "base",
             "rz_epsilon": 0.001,
             "parallel": True,
@@ -259,3 +261,64 @@ def test_main_normalizes_comma_separated_passes(monkeypatch, tmp_path):
         == 0
     )
     assert captured["passes"] == ["CancelGates", "PhaseFoldRand"]
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        (["--keep-ccx"], "requires"),
+        (["--to-clifford-t", "--decompose-ccx", "--keep-ccx"], "conflicts"),
+        (["--passes", "ToCliffordT,DecomposeToffoli", "--keep-ccx"], "conflicts"),
+        (["--passes", "ToCliffordT", "--passes", "CancelGates"], "more than once"),
+        (["--passes", "ToCliffordT", "-O3"], "--passes"),
+        (["--to-clifford-t", "--epsilon", "nan"], "positive, finite"),
+        (["--to-clifford-t", "--passes", "Unknown"], "unknown pass"),
+        (["--to-clifford-t", "--superopt-gates", "rz"], "SuperOpt"),
+        (["--to-clifford-t"], "symbolic"),
+    ],
+)
+def test_clifford_t_errors_preserve_existing_output(tmp_path, flags, expected):
+    src = tmp_path / "input.qasm"
+    dst = tmp_path / "output.qasm"
+    src.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; input angle a; qubit q; rz(a) q;'
+    )
+    dst.write_text("sentinel")
+    result = run_module(src, "-o", dst, *flags)
+    assert result.returncode != 0
+    assert expected in result.stderr
+    assert "Traceback" not in result.stderr and result.stdout == ""
+    assert dst.read_text() == "sentinel"
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--to-clifford-t", "--decompose-cz", "--decompose-rz", "--parallel"],
+        ["--passes", "CancelGates,ToCliffordT,SuperOpt", "--fixpoint"],
+        ["--to-clifford-t", "--passes", "CancelGates"],
+    ],
+)
+def test_clifford_t_with_custom_includes_and_keep_ccx(tmp_path, flags):
+    src = tmp_path / "input.qasm"
+    dst = tmp_path / "output.qasm"
+    gates = tmp_path / "library"
+    gates.mkdir()
+    (gates / "custom.inc").write_text("gate foo a,b,c { cswap a,b,c; }")
+    src.write_text(
+        'OPENQASM 3.1; include "stdgates.inc"; include "custom.inc"; qubit[3] q; foo q[0],q[1],q[2];'
+    )
+    result = run_module(
+        src,
+        "-o",
+        dst,
+        "-I",
+        gates,
+        "--inline-custom-gates",
+        "--keep-ccx",
+        "--superopt-gates=base",
+        *flags,
+    )
+    assert result.returncode == 0, result.stderr
+    output = dst.read_text()
+    assert "ccx " in output and "cswap" not in output and "foo" not in output

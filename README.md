@@ -109,14 +109,25 @@ It retains exact pi fractions and declines numeric sums that add rounding.
 
 **Optional decomposition**
 
+```bash
+tzap input.qasm --to-clifford-t -o output.qasm
+```
+
+`--to-clifford-t` limits unitary gates to H, X, Z, S, Sdg, T, Tdg, and CX.
+Add `--keep-ccx` to allow CCX and CCZ too. tzap expands custom gates and
+preserves classical control flow, measurements, resets, and barriers.
+If a gate or runtime angle cannot be lowered, conversion fails.
+
+To decompose only selected gates, use these flags.
+
 | Flag | Gates | Decomposition |
 |---|---|---|
 | `--decompose-ccx` | CCX, CCZ | Clifford+T |
 | `--decompose-cz` | CZ | H, CX, H |
 | `--decompose-rotations` | P, Rx, Ry, Rz and their controlled forms | Clifford+T |
 
-For numeric rotations, `--epsilon` sets the maximum approximation error per
-gate (default `1e-10`). Symbolic rotations stay native.
+`--decompose-rotations` leaves runtime angles intact. Both rotation synthesis
+and `--to-clifford-t` use `--epsilon` per synthesized rotation (default `1e-10`).
 
 **PBC circuits**
 

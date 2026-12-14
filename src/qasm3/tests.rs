@@ -220,14 +220,24 @@ fn measured_blocks_preserve_full_channel_for_every_initial_store() {
         tdg q[0]; h q[1]; s q[1];
         measure q[1] -> right[1];
         sdg q[1]; h q[0];"#;
-    let before = expanded(source);
-    for passes in [
-        None,
-        Some(vec![PassName::PhaseFoldRand]),
-        Some(vec![PassName::PhaseFoldPauli]),
+    let converted_source = source
+        .replace("cx q[0],q[1];", "ch q[0],q[1];")
+        .replace("sdg q[1];", "sdg q[1]; sx q[1];");
+    for (passes, to_clifford_t) in [
+        (None, false),
+        (Some(vec![PassName::PhaseFoldRand]), false),
+        (Some(vec![PassName::PhaseFoldPauli]), false),
+        (None, true),
     ] {
+        let source = if to_clifford_t {
+            &converted_source
+        } else {
+            source
+        };
+        let before = expanded(source);
         let options = Options {
             passes,
+            to_clifford_t,
             level: Level::O3,
             ..Default::default()
         };
@@ -235,11 +245,20 @@ fn measured_blocks_preserve_full_channel_for_every_initial_store() {
         assert!(result.qasm.contains("dst = measure q;"));
         assert!(result.qasm.contains("measure q[1] -> right[1];"));
         let after = expanded(&result.qasm);
-        assert!(
-            after.gates().len() < before.gates().len(),
-            "{}",
-            result.qasm
-        );
+        if to_clifford_t {
+            assert!(
+                after.gate_set().is_subset(
+                    crate::super_opt::BASE_GATE_SET
+                        .union(crate::circuit::GateSet::singleton(GateKind::Measure))
+                )
+            );
+        } else {
+            assert!(
+                after.gates().len() < before.gates().len(),
+                "{}",
+                result.qasm
+            );
+        }
         for initial in 0..16 {
             let bits = (0..4).map(|i| initial & (1 << i) != 0).collect::<Vec<_>>();
             let channel = |c| circuit_channel(c, &bits, Default::default()).unwrap();

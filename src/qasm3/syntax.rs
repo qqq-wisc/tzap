@@ -54,6 +54,9 @@ pub(super) enum Kind<'a> {
         plain: bool,
     },
     Calibration(&'a str),
+    Boxed(Block<'a>),
+    OpaqueQuantum,
+    GlobalPhase(&'a str),
     Fence,
 }
 
@@ -301,12 +304,18 @@ peg::parser! {
         rule call(d: usize) -> Kind<'input> =
             modifiers:modifier(d)* name:id() _ args:params(d)? _ timing:size(d)? _
             operands:list(<operand(d)>) _ ";" {
-                if timing.is_some() {Kind::Fence} else {
+                if timing.is_some() {Kind::OpaqueQuantum} else {
                     Kind::Call(Call{modifiers,name,params:args.unwrap_or_default(),operands})
                 }
             }
             / modifiers:modifier(d)* kw("gphase") args:params(d)? _ timing:size(d)? _ ops:list(<operand(d)>)? _ ";" {
-                if timing.is_some() || modifiers.is_empty() {Kind::Fence} else {
+                if timing.is_some() { Kind::OpaqueQuantum }
+                else if modifiers.is_empty() {
+                    match (args.as_deref(), ops) {
+                        (Some([a]), None) => Kind::GlobalPhase(a),
+                        _ => Kind::OpaqueQuantum,
+                    }
+                } else {
                     Kind::Call(Call{modifiers,name:"gphase",params:args.unwrap_or_default(),operands:ops.unwrap_or_default()})
                 }
             }
@@ -334,8 +343,8 @@ peg::parser! {
                     Kind::NativeCcz
                 } else {Kind::Definition(Definition{name,params:params.flatten().unwrap_or_default(),qubits,body})}
             }
-            / kw("box") size(d)? _ scope(d) {Kind::Fence}
-            / kw("cal") cal_body(d) {Kind::Fence}
+            / kw("box") size(d)? _ b:scope(d) {Kind::Boxed(b)}
+            / kw("cal") cal_body(d) {Kind::OpaqueQuantum}
             / calibration(d)
             / kw("const") ty:$(scalar(d)) _ name:id() _ "=" _ s:$(measure(d) / init(d,false)) _ ";" {Kind::Constant(name,ty,s)}
             / kw("let") name:id() _ "=" _ s:$(expr(d) (_ "++" _ expr(d))*) _ ";" {Kind::Alias(name,s)}
@@ -379,6 +388,8 @@ peg::parser! {
         rule source_token() =
             ("#"? "pragma" !cont() line() / "@" word() line() / kw("cal") cal_body(0) / calibration(0)) _
             / token()
+        pub rule has_durationof() = prefix() (!kw("durationof") source_token())* &kw("durationof")
+            #{|input, _| peg::RuleResult::Matched(input.len(), ())}
         rule timing_constraint() = kw("durationof") / kw("box") "["
         pub rule observes_duration() = prefix() (!timing_constraint() source_token())* &timing_constraint()
             #{|input, _| peg::RuleResult::Matched(input.len(), ())}

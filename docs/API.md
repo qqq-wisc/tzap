@@ -332,6 +332,8 @@ CCX/CCZ, CZ, or Rz decomposition.
 | `decompose_rz` | `false` | Compatibility alias for `decompose_rotations` |
 | `decompose_cz` | `false` | Decompose CZ into H+CX+H before optimizing |
 | `decompose_ccx` | `false` | Decompose CCX and CCZ into Clifford+T |
+| `to_clifford_t` | `false` | Require H, X, Z, S, Sdg, T, Tdg, and CX for all unitary gates |
+| `keep_ccx` | `false` | Also permit CCX and CCZ during Clifford+T conversion |
 | `rz_epsilon` | `1e-10` | Per-input-gate certified spectral epsilon for rotation decomposition |
 | `parallel` | `false` | Optimize gate-contiguous chunks concurrently, then concatenate |
 | `superopt` | all `None` | Per-run overrides for the SuperOpt window/MURM bounds |
@@ -379,7 +381,7 @@ remains separate. Exact folds add no arithmetic rounding.
 returns the original circuit. Exact quarter turns lower without approximation.
 
 Y, SX, SWAP, CY, CH, and CSWAP have exact input matrices for SuperOpt; its
-synthesis basis remains unchanged. The decomposition passes leave CH and CSWAP
+synthesis basis remains unchanged. The individual decomposition passes leave CH and CSWAP
 native. `to_pbc` lowers Y, SX, CY, SWAP, CH, CSWAP, quarter-turn single-qubit
 rotations, and Clifford-angle controlled rotations exactly. For other rotations,
 `tzap::pbc::needs_decomposition` is true and the `UnsupportedGate` error names
@@ -444,6 +446,7 @@ A custom pass only needs to supply `name` and `run`.
 | `DecomposeToffoli` | `tzap::decompose` | Breaks CCX and CCZ gates into Clifford+T |
 | `DecomposeCz` | `tzap::decompose` | Explicitly lowers CZ gates to H+CX+H |
 | `DecomposeRotations` | `tzap::decompose` | Decomposes phase gates and ordinary/controlled rotations into Clifford+T |
+| `ToCliffordT` | `tzap::clifford_t` | Converts all unitary gates to the requested basis or returns an error |
 | `CancelGates` | `tzap::cancel` | Removes adjacent self-inverse gate pairs (HH, XX, etc.) |
 | `SuperOpt` | `tzap::super_opt` | Replaces small windows using its shared MURM |
 | `PhaseFoldRand` | `tzap::phase_fold_rand` | Merges T/Rz gates across the circuit via randomized parity tracking |
@@ -581,6 +584,37 @@ successive versions of one evolving circuit (e.g. inside a fixpoint loop) — it
 anchors new windows only near what changed since the previous `run` call,
 which is unsound if the instance ever sees unrelated circuits or concurrent
 chunks, so don't share an incremental instance across parallel workers.
+
+### Clifford+T output
+
+```rust,ignore
+use tzap::clifford_t::ToCliffordT;
+
+let target = ToCliffordT { keep_ccx: true, ..Default::default() };
+let converted = target.try_run(&circuit)?;
+```
+
+Use `Options::to_clifford_t` or Python's `to_clifford_t=True` for the full
+optimization pipeline. Presets optimize native gates first. Conversion then
+expands remaining custom gates, lowers fixed gates such as CH and CSWAP,
+and folds angles before synthesis. When conversion changes the circuit, a
+second optimization stage restricts SuperOpt to the output basis.
+
+With explicit passes, `to_clifford_t` converts after the listed passes.
+List `ToCliffordT` to choose the conversion point instead. After conversion,
+SuperOpt can use only gates allowed by both `superopt_gates` and the target.
+If they have no gates in common, tzap skips SuperOpt for that stage.
+`keep_ccx` permits both CCX and CCZ and conflicts
+with `decompose_ccx` and `DecomposeToffoli`. It does not prevent cancellation.
+OpenQASM 3 spells CCZ as `ctrl(2) @ z`.
+
+Program conversion checks the emitted source, including calls outside
+optimization regions. It fails if a runtime angle survives, a call has no
+known implementation, or a protected scope prevents a required rewrite.
+Measurements, resets, barriers, and classical control flow remain in the
+program. The error budget applies to each synthesized rotation. A loop can
+execute the same rotation many times, so the program report omits a total
+error bound when synthesis occurs.
 
 ### DecomposeRotations epsilon
 

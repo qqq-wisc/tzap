@@ -8,6 +8,7 @@ pub mod symbolic_angle;
 
 pub mod cancel;
 pub mod circuit;
+pub mod clifford_t;
 pub mod cnot_min;
 pub mod decompose;
 pub mod experimental;

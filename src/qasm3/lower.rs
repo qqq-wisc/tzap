@@ -207,12 +207,16 @@ impl<'a> Builder<'a> {
             return Ok(());
         }
         self.force |= matches!(op, Resolved::Expanded(_));
-        if width > 1 || op.cost() > 1 || matches!(op, Resolved::Expanded(_)) {
+        let cost = match &op {
+            Resolved::Custom(def) if p.strict => def.body.len().max(1),
+            _ => op.cost(),
+        };
+        if width > 1 || cost > 1 || matches!(op, Resolved::Expanded(_)) {
             p.budget = p
                 .budget
                 .checked_sub(
                     width
-                        .checked_mul(op.cost())
+                        .checked_mul(cost)
                         .ok_or("gate expansion limit exceeded")?,
                 )
                 .ok_or("gate expansion limit exceeded")?;
@@ -257,8 +261,8 @@ impl Program<'_> {
             };
             if !stmt.annotated
                 && let Kind::Call(call) = &stmt.kind
-                && let Some(op) =
-                    Resolved::resolve(call, &scope, self.inline).map_err(&line_error)?
+                && let Some(op) = Resolved::resolve(call, &scope, self.inline, self.strict)
+                    .map_err(&line_error)?
             {
                 let mut args = Vec::new();
                 for arg in &call.operands {
@@ -355,7 +359,25 @@ impl Program<'_> {
                 Kind::Include(name) => {
                     return Err(line_error(super::imports::unresolved(name)));
                 }
+                Kind::GlobalPhase(angle)
+                    if self.strict
+                        && !stmt.annotated
+                        && super::value::eval(angle, &scope.constants).is_some() =>
+                {
+                    // An unconditional global phase has no observable effect.
+                    self.overrides.push((
+                        stmt.span.clone(),
+                        if stmt.single {
+                            "{}".into()
+                        } else {
+                            String::new()
+                        },
+                    ));
+                }
                 Kind::NativeCcz => {
+                    if self.strict {
+                        self.overrides.push((stmt.span.clone(), String::new()));
+                    }
                     if stmt.annotated
                         || !scope.standard
                         || ["h", "ccx", "z"]
@@ -366,6 +388,9 @@ impl Program<'_> {
                     }
                 }
                 Kind::Definition(def) => {
+                    if self.strict && operation::signature(def.name).is_none() {
+                        self.overrides.push((stmt.span.clone(), String::new()));
+                    }
                     if let Some((params, arity)) = operation::signature(def.name) {
                         if scope.blocked.contains(def.name) {
                             continue;
@@ -390,7 +415,7 @@ impl Program<'_> {
                         }
                         self.override_definition(stmt, def.name, &mut scope);
                     } else if scope.blocked.insert(def.name) && !stmt.annotated {
-                        if let Some(template) = Template::compile(def, &scope) {
+                        if let Some(template) = Template::compile(def, &scope, self.strict) {
                             scope
                                 .definitions
                                 .insert(def.name, std::sync::Arc::new(template));

@@ -43,6 +43,7 @@ impl Resolved {
         call: &Call<'_>,
         scope: &Scope<'_>,
         inline: bool,
+        strict: bool,
     ) -> Result<Option<Self>, String> {
         // A hidden or calibrated U also prevents builtin-only emission
         // when the operation was reached through a user definition.
@@ -50,7 +51,7 @@ impl Resolved {
             return Ok(None);
         }
         if let Some(definition) = scope.definitions.get(call.name) {
-            return definition.instantiate(call, scope, inline);
+            return definition.instantiate(call, scope, inline, strict);
         }
         if scope.blocked.contains(call.name) {
             return Ok(None);

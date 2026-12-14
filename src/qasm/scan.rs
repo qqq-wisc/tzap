@@ -42,6 +42,10 @@ impl<'a> Scanner<'a> {
         Ok(true)
     }
 
+    pub fn position(&self) -> usize {
+        self.pos
+    }
+
     pub fn next(&mut self) -> Result<Option<Statement<'a>>, String> {
         let bytes = self.source.as_bytes();
         loop {

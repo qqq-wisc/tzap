@@ -23,11 +23,15 @@ def _parser() -> argparse.ArgumentParser:
     levels.add_argument("-O3", action="store_const", const="O3", dest="level")
     levels.add_argument("-Osuper", action="store_const", const="Osuper", dest="level")
     parser.set_defaults(level="O3")
-    parser.add_argument("--passes", help="comma-separated explicit pass pipeline")
+    levels.add_argument(
+        "--passes", action="append", help="comma-separated explicit pass pipeline"
+    )
     parser.add_argument("--fixpoint", action="store_true")
     parser.add_argument("--decompose-rotations", "--decompose-rz", action="store_true")
     parser.add_argument("--decompose-cz", action="store_true")
     parser.add_argument("--decompose-ccx", action="store_true")
+    parser.add_argument("--to-clifford-t", action="store_true")
+    parser.add_argument("--keep-ccx", action="store_true")
     parser.add_argument("--inline-custom-gates", action="store_true")
     parser.add_argument("-I", "--include-path", action="append", default=[])
     parser.add_argument("--superopt-gates", default="auto")
@@ -40,7 +44,12 @@ def _parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.passes and len(args.passes) > 1:
+        parser.error(
+            "--passes was given more than once. Combine all passes in one comma-separated list"
+        )
     output = args.output or args.output_positional
     try:
         with open(args.input, "r", encoding="utf-8") as source:
@@ -49,7 +58,9 @@ def main(argv: list[str] | None = None) -> int:
             print(note, file=sys.stderr)
         passes = None
         if args.passes is not None:
-            passes = [name.strip() for name in args.passes.split(",") if name.strip()]
+            passes = [
+                name.strip() for name in args.passes[0].split(",") if name.strip()
+            ]
         result = optimize_qasm(
             qasm,
             level=args.level,
@@ -58,6 +69,8 @@ def main(argv: list[str] | None = None) -> int:
             decompose_rotations=args.decompose_rotations,
             decompose_cz=args.decompose_cz,
             decompose_ccx=args.decompose_ccx,
+            to_clifford_t=args.to_clifford_t,
+            keep_ccx=args.keep_ccx,
             inline_custom_gates=args.inline_custom_gates,
             include_paths=[str(Path(args.input).parent), *args.include_path],
             superopt_gates=args.superopt_gates,

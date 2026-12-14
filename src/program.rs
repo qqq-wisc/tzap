@@ -103,6 +103,7 @@ pub struct Program<'a> {
     pub(crate) observes_duration: bool,
     pub(crate) budget: usize,
     pub(crate) inline: bool,
+    pub(crate) strict: bool,
     pub(crate) warnings: Vec<String>,
     pub(crate) overrides: Vec<(Range<usize>, String)>,
 }
@@ -129,6 +130,7 @@ impl<'a> Program<'a> {
             observes_duration: false,
             budget: qasm::ParseLimits::default().expanded_gates,
             inline: false,
+            strict: false,
             warnings: vec![],
             overrides: vec![],
         }
@@ -170,9 +172,57 @@ impl<'a> Program<'a> {
         options: &Options,
         observer: &dyn Observer,
     ) -> Result<Output, optimize::Error> {
-        self.transform(|c| {
-            optimize::optimize_with(c, options, observer).map(|(out, r)| (out, r.numerical))
-        })
+        let target = options.conversion()?;
+        // A normal parse may leave custom calls or opaque gates in the source.
+        // Rebind those calls for strict output, even for a library caller that
+        // only decided on a target after inspecting the parsed program.
+        let strict;
+        let program = if target.is_some() {
+            strict = match self.version {
+                Version::Two => qasm::parse_program_mode(self.source, true),
+                Version::Three => qasm3::parse_mode(self.source, self.inline, true),
+            }
+            .map_err(optimize::Error::Conversion)?;
+            &strict
+        } else {
+            self
+        };
+        let output = program.transform(
+            |region| {
+                optimize::optimize_with(&region.circuit, options, observer)
+                    .map(|(out, r)| (out, r.numerical))
+                    .map_err(|e| match e {
+                        optimize::Error::Conversion(msg) => optimize::Error::Conversion(format!(
+                            "region starting at line {}: {msg}",
+                            program.line(region.spans[0].start)
+                        )),
+                        other => other,
+                    })
+            },
+            optimize::Error::Conversion,
+        )?;
+        if let Some(target) = target {
+            target.check(output.gate_set)?;
+            // Verify source left outside circuit regions, including unresolved
+            // broadcasts, annotated statements and timing-protected blocks.
+            match self.version {
+                Version::Three => qasm3::check_basis(&output.qasm, target.basis(), self.v31)
+                    .map_err(optimize::Error::Conversion)?,
+                Version::Two => {
+                    let emitted =
+                        qasm::parse_program(&output.qasm).map_err(optimize::Error::Conversion)?;
+                    target.check(emitted.gate_set())?;
+                }
+            }
+        }
+        Ok(output)
+    }
+
+    fn line(&self, offset: usize) -> usize {
+        1 + self.source[..offset]
+            .bytes()
+            .filter(|&c| c == b'\n')
+            .count()
     }
 
     /// Run an external circuit transformation (for example, the Lean backend)
@@ -182,36 +232,41 @@ impl<'a> Program<'a> {
         &self,
         mut rewrite: impl FnMut(&Circuit) -> Result<Circuit, String>,
     ) -> Result<Output, String> {
-        let mut result = self.transform(|c| {
-            let out = rewrite(c)?;
-            if out.num_qubits != c.num_qubits
-                || out.num_cbits != c.num_cbits
-                || out
-                    .gates()
-                    .iter()
-                    .filter(|g| matches!(g, Gate::measure { .. }))
-                    .ne(c
+        let mut result = self.transform(
+            |region| {
+                let c = &region.circuit;
+                let out = rewrite(c)?;
+                if out.num_qubits != c.num_qubits
+                    || out.num_cbits != c.num_cbits
+                    || out
                         .gates()
                         .iter()
-                        .filter(|g| matches!(g, Gate::measure { .. })))
-                || out.gates().iter().any(|g| {
-                    matches!(g, Gate::reset(_))
-                        || crate::circuit::qubits_of(g)
+                        .filter(|g| matches!(g, Gate::measure { .. }))
+                        .ne(c
+                            .gates()
                             .iter()
-                            .any(|&q| q as usize >= c.num_qubits)
-                })
-            {
-                return Err(String::from("invalid region returned by backend"));
-            }
-            Ok((out, NumericalReport::default()))
-        })?;
+                            .filter(|g| matches!(g, Gate::measure { .. })))
+                    || out.gates().iter().any(|g| {
+                        matches!(g, Gate::reset(_))
+                            || crate::circuit::qubits_of(g)
+                                .iter()
+                                .any(|&q| q as usize >= c.num_qubits)
+                    })
+                {
+                    return Err(String::from("invalid region returned by backend"));
+                }
+                Ok((out, NumericalReport::default()))
+            },
+            std::convert::identity,
+        )?;
         result.report.numerical.certified_error_bound = None;
         Ok(result)
     }
 
     fn transform<E>(
         &self,
-        mut rewrite: impl FnMut(&Circuit) -> Result<(Circuit, NumericalReport), E>,
+        mut rewrite: impl FnMut(&Region) -> Result<(Circuit, NumericalReport), E>,
+        emission_error: fn(String) -> E,
     ) -> Result<Output, E> {
         let mut input = self.fixed;
         let mut output = self.fixed;
@@ -232,18 +287,24 @@ impl<'a> Program<'a> {
         };
         for r in &self.regions {
             write_edits(r.spans[0].start, &mut text, &mut cursor);
-            let (result, report) = rewrite(&r.circuit)?;
+            let (result, report) = rewrite(r)?;
             accumulate(&mut input, &r.circuit);
             // Commit a rewrite only if every new statement can be expressed
             // with the names and numeric literals available in this scope.
             let checkpoint = text.len();
-            let result = if (!r.force && r.circuit.gates() == result.gates())
+            let result = if (!self.strict && !r.force && r.circuit.gates() == result.gates())
                 || r.replace(self.source, &mut cursor, &result, &mut text)
                     .is_some()
             {
                 merge(&mut numerical, report);
                 &result
             } else {
+                if self.strict {
+                    return Err(emission_error(format!(
+                        "line {}: cannot emit the requested gates in this scope",
+                        self.line(r.spans[0].start)
+                    )));
+                }
                 text.truncate(checkpoint);
                 &r.circuit
             };

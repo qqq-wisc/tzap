@@ -89,7 +89,12 @@ pub(crate) fn needs_classical_layout(source: &str) -> bool {
 
 /// Parse resolved OpenQASM 2.0 source as a set of independently optimizable regions.
 pub fn parse_program(qasm: &str) -> Result<Program<'_>, String> {
+    parse_program_mode(qasm, false)
+}
+
+pub(crate) fn parse_program_mode(qasm: &str, strict: bool) -> Result<Program<'_>, String> {
     let mut program = Program::new(qasm, crate::program::Version::Two);
+    program.strict = strict;
     parse_with(qasm, ParseLimits::default(), false, Some(&mut program))?;
     Ok(program)
 }
@@ -115,6 +120,8 @@ fn parse_with(
         return Err("expression nesting limit cannot exceed 256".into());
     }
     let mut scanner = scan::Scanner::new(qasm);
+    let mut header_end = scanner.position();
+    let mut relocate_library = false;
     let mut registry = definitions::Registry::default();
     let mut budget = inline::Budget::default();
     let mut registers = Vec::new();
@@ -185,6 +192,12 @@ fn parse_with(
                     angles: &mut angles,
                 },
             )?;
+            if let Some(p) = program.as_deref_mut().filter(|p| p.strict) {
+                // The strict writer expands every executable call, including
+                // calls that already have a base-gate body.
+                p.overrides
+                    .push((statement.span.start..scanner.position(), String::new()));
+            }
             continue;
         }
         if matches!(statement.end, b'{' | b'}') {
@@ -192,6 +205,7 @@ fn parse_with(
         }
         match keyword {
             "OPENQASM" => {
+                header_end = statement.span.end;
                 if rest != "2.0" {
                     return Err(format!(
                         "line {line_num}: unsupported OPENQASM version '{rest}'"
@@ -216,6 +230,14 @@ fn parse_with(
                 {
                     p.overrides.push((statement.span, String::new()));
                     continue;
+                }
+                // A builtin U/CX before the include may become a named gate.
+                if let Some(p) = program.as_deref_mut()
+                    && p.strict
+                    && !p.regions.is_empty()
+                {
+                    relocate_library = true;
+                    p.overrides.push((statement.span, String::new()));
                 }
                 registry.import_library(
                     line_num,
@@ -360,6 +382,10 @@ fn parse_with(
                 if let Some(p) = program.as_deref_mut() {
                     if expanded {
                         block.record(statement.span);
+                    } else if p.strict {
+                        return Err(format!(
+                            "line {line_num}: opaque or unresolved gate '{keyword}'"
+                        ));
                     } else {
                         block.finish(p, &mut gates, &registers, registry.library);
                     }
@@ -370,6 +396,12 @@ fn parse_with(
     if let Some(p) = program {
         block.finish(p, &mut gates, &registers, registry.library);
         p.num_qubits = num_qubits;
+        if p.strict && (relocate_library || !registry.library) && !p.regions.is_empty() {
+            p.overrides.insert(
+                0,
+                (header_end..header_end, "\ninclude \"qelib1.inc\";\n".into()),
+            );
+        }
     }
     let mut circuit = Circuit::with_cbits(num_qubits, num_cbits);
     circuit.gates = gates;

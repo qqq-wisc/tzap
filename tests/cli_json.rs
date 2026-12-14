@@ -125,6 +125,8 @@ fn assert_schema(report: &Json, context: &str) {
             "decompose_rz",
             "decompose_cz",
             "decompose_ccx",
+            "to_clifford_t",
+            "keep_ccx",
             "rz_epsilon",
             "parallel",
             "superopt",

@@ -23,6 +23,8 @@ def _optimize_qasm(
     decompose_rz: bool = False,
     decompose_cz: bool = False,
     decompose_ccx: bool = False,
+    to_clifford_t: bool = False,
+    keep_ccx: bool = False,
     inline_custom_gates: bool = False,
     include_paths: list[str] | None = None,
     rz_epsilon: float = ...,

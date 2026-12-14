@@ -15,6 +15,7 @@ use rayon::prelude::*;
 
 use crate::cancel::CancelGates;
 use crate::circuit::{Circuit, Gate, GateKind, GateSet, qubit_operands};
+use crate::clifford_t::ToCliffordT;
 use crate::cnot_min::CnotMin;
 use crate::decompose::{DecomposeCz, DecomposeRotations, DecomposeToffoli};
 use crate::experimental::{PhaseFoldDense, PhaseFoldSparse};
@@ -103,6 +104,7 @@ pub enum PassName {
     DecomposeToffoli,
     DecomposeCz,
     DecomposeRotations,
+    ToCliffordT,
     CancelGates,
     SuperOpt,
     PhaseFoldRand,
@@ -120,6 +122,7 @@ pub enum StageKind {
     DecomposeCcx,
     DecomposeCz,
     DecomposeRotations,
+    ToCliffordT,
     PostDecompositionOptimization,
 }
 
@@ -132,6 +135,7 @@ impl StageKind {
         match self {
             Self::ExplicitPipeline => "Running explicit pipeline",
             Self::InputOptimization => "Optimizing input circuit",
+            Self::ToCliffordT => "Converting to Clifford+T",
             Self::DecomposeCcx => "Decomposing CCX/CCZ",
             Self::DecomposeCz => "Decomposing CZ",
             Self::DecomposeRotations => "Decomposing rotations",
@@ -160,7 +164,12 @@ impl PassName {
     /// Advertised passes — `(name, variant, description)` — in a stable order
     /// suitable for listing to a user. Experimental passes are intentionally
     /// omitted.
-    pub const ALL: [(&'static str, PassName, &'static str); 8] = [
+    pub const ALL: [(&'static str, PassName, &'static str); 9] = [
+        (
+            "ToCliffordT",
+            PassName::ToCliffordT,
+            "Convert all unitary gates to the Clifford+T basis",
+        ),
         (
             "DecomposeToffoli",
             PassName::DecomposeToffoli,
@@ -350,7 +359,11 @@ pub struct Options {
     pub decompose_cz: bool,
     /// Decompose CCX and CCZ gates into Clifford+T.
     pub decompose_ccx: bool,
-    /// Per-input-gate approximation epsilon for `decompose_rotations` (and its alias).
+    /// Require all executable unitary gates to use the Clifford+T base library.
+    pub to_clifford_t: bool,
+    /// Also allow native CCX and CCZ during Clifford+T conversion.
+    pub keep_ccx: bool,
+    /// Per-input-gate approximation epsilon for rotation synthesis.
     pub rz_epsilon: f64,
     /// Optimize gate-contiguous chunks of the circuit in parallel, then
     /// concatenate the results (see [`optimize`]).
@@ -371,6 +384,8 @@ impl Default for Options {
             decompose_rz: false,
             decompose_cz: false,
             decompose_ccx: false,
+            to_clifford_t: false,
+            keep_ccx: false,
             rz_epsilon: DEFAULT_RZ_EPSILON,
             parallel: false,
             superopt: SuperOptBounds::default(),
@@ -380,6 +395,47 @@ impl Default for Options {
 }
 
 impl Options {
+    /// The target may be requested as an output option or an explicit pass.
+    pub fn converts_to_clifford_t(&self) -> bool {
+        self.to_clifford_t
+            || self
+                .passes
+                .as_ref()
+                .is_some_and(|p| p.contains(&PassName::ToCliffordT))
+    }
+
+    fn clifford_t_target(&self) -> ToCliffordT {
+        ToCliffordT {
+            keep_ccx: self.keep_ccx,
+            epsilon: self.rz_epsilon,
+        }
+    }
+
+    pub(crate) fn conversion(&self) -> Result<Option<ToCliffordT>, Error> {
+        if !self.converts_to_clifford_t() {
+            if self.keep_ccx {
+                return Err(Error::Conversion(
+                    "--keep-ccx requires --to-clifford-t or ToCliffordT".into(),
+                ));
+            }
+            return Ok(None);
+        }
+        if self.keep_ccx
+            && (self.decompose_ccx
+                || self
+                    .passes
+                    .as_ref()
+                    .is_some_and(|p| p.contains(&PassName::DecomposeToffoli)))
+        {
+            return Err(Error::Conversion(
+                "--keep-ccx conflicts with --decompose-ccx or DecomposeToffoli".into(),
+            ));
+        }
+        let target = self.clifford_t_target();
+        target.validate()?;
+        Ok(Some(target))
+    }
+
     /// Whether rotation synthesis was requested through either option name.
     pub fn decompose_rotations_enabled(&self) -> bool {
         self.decompose_rotations || self.decompose_rz
@@ -530,12 +586,14 @@ pub struct Report {
 pub enum Error {
     /// The MURM backing [`PassName::SuperOpt`] could not be built.
     SuperOpt(SuperOptError),
+    Conversion(String),
     Synthesis(crate::decompose::SynthesisError),
 }
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Error::Conversion(error) => write!(f, "cannot convert to Clifford+T: {error}"),
             Error::Synthesis(error) => write!(f, "rotation synthesis failed: {error}"),
             Error::SuperOpt(error) => write!(f, "failed to initialize SuperOpt: {error}"),
         }
@@ -994,6 +1052,7 @@ fn run_explicit_pass(
     }
 
     match name {
+        PassName::ToCliffordT => options.clifford_t_target().try_run(circuit),
         PassName::DecomposeToffoli => map_pass!(DecomposeToffoli),
         PassName::DecomposeCz => map_pass!(DecomposeCz),
         PassName::DecomposeRotations => run_map_reduce(
@@ -1052,11 +1111,25 @@ fn run_explicit_sweep(
     if !options.parallel {
         observer.progress_update(round, &current, baseline);
     }
+    // Conversion in a previous fixpoint round still constrains SuperOpt
+    // before this round reaches the named conversion pass again.
+    let mut after_conversion = (round.is_some_and(|r| r > 1)
+        && names.contains(&PassName::ToCliffordT))
+    .then(|| target_options(options));
     for &name in names {
         // Timed here, around the pass alone, so `--json` reports each pass's
         // own time apart from parsing, metrics and output.
         let start = Instant::now();
-        let next = run_explicit_pass(&current, name, options, num_chunks, observer)?;
+        let next = run_explicit_pass(
+            &current,
+            name,
+            after_conversion.as_ref().unwrap_or(options),
+            num_chunks,
+            observer,
+        )?;
+        if name == PassName::ToCliffordT {
+            after_conversion = Some(target_options(options));
+        }
         observer.pass_done(name.label(), &current, &next, start.elapsed());
         current = next;
         if !options.parallel {
@@ -1251,6 +1324,34 @@ fn check_output_invariants(input: &Circuit, result: &Circuit, decomposed: GateSe
     }
 }
 
+fn convert_to_target(
+    circuit: &Circuit,
+    target: ToCliffordT,
+    observer: &dyn Observer,
+) -> Result<Circuit, Error> {
+    observer.stage_start(StageKind::ToCliffordT);
+    let start = Instant::now();
+    let lowered = target.try_run(circuit)?;
+    observer.pass_done(
+        PassName::ToCliffordT.label(),
+        circuit,
+        &lowered,
+        start.elapsed(),
+    );
+    Ok(lowered)
+}
+
+// Auto derives its optional gates from the converted circuit and Base is
+// already a subset. An explicit list may only shrink. If the intersection
+// is empty, the existing SuperOpt paths skip table construction.
+fn target_options(options: &Options) -> Options {
+    let mut constrained = options.clone();
+    if let SuperOptGates::Explicit(basis) = &mut constrained.superopt_gates {
+        *basis = basis.intersection(options.clifford_t_target().basis());
+    }
+    constrained
+}
+
 /// Optimize `circuit`, reporting nothing along the way.
 ///
 /// ```rust,ignore
@@ -1278,21 +1379,36 @@ pub fn optimize_with(
     options: &Options,
     observer: &dyn Observer,
 ) -> Result<(Circuit, Report), Error> {
+    let conversion = options.conversion()?;
     let counters = std::sync::Arc::new(crate::angle_stats::Counters::default());
     let _scope = crate::angle_stats::Scope::install(Some(counters.clone()));
     let input = Metrics::of(circuit);
     let num_chunks = num_par_chunks();
 
-    // Explicit pipeline via `passes`: run exactly what the caller listed, in
-    // order, with the original input as the reporting baseline.
+    let finish = |result: Circuit, forbidden: GateSet| {
+        if let Some(target) = conversion {
+            target.check(result.gate_set())?;
+        }
+        check_output_invariants(circuit, &result, forbidden);
+        let report = Report {
+            input,
+            baseline: input,
+            output: Metrics::of(&result),
+            numerical: crate::angle_stats::NumericalReport::collected(circuit, options, &counters),
+        };
+        Ok((result, report))
+    };
+
+    // An explicit ToCliffordT chooses the conversion point. Otherwise
+    // apply the requested output conversion after the explicit pipeline.
     if let Some(names) = &options.passes {
         let uses_rotations = names
             .iter()
             .any(|p| matches!(p, PassName::DecomposeRotations));
-        if options.parallel || uses_rotations {
+        if options.parallel || uses_rotations || conversion.is_some() {
             init_global_pool();
         }
-        let result = run_optimization_stage(
+        let mut result = run_optimization_stage(
             circuit,
             StageKind::ExplicitPipeline,
             OptimizationStage::Explicit,
@@ -1300,17 +1416,15 @@ pub fn optimize_with(
             num_chunks,
             observer,
         )?;
-        check_output_invariants(circuit, &result, GateSet::EMPTY);
-        let report = Report {
-            input,
-            baseline: input,
-            output: Metrics::of(&result),
-            numerical: crate::angle_stats::NumericalReport::collected(circuit, options, &counters),
-        };
-        return Ok((result, report));
+        if let Some(target) = conversion
+            && !names.contains(&PassName::ToCliffordT)
+        {
+            result = convert_to_target(&result, target, observer)?;
+        }
+        return finish(result, GateSet::EMPTY);
     }
 
-    if options.parallel || options.decompose_rotations_enabled() {
+    if options.parallel || options.decompose_rotations_enabled() || conversion.is_some() {
         init_global_pool();
     }
 
@@ -1327,6 +1441,24 @@ pub fn optimize_with(
         num_chunks,
         observer,
     )?;
+    if let Some(target) = conversion {
+        let lowered = convert_to_target(&native, target, observer)?;
+        let result = if lowered.gates() == native.gates() {
+            lowered
+        } else {
+            run_optimization_stage(
+                &lowered,
+                StageKind::PostDecompositionOptimization,
+                OptimizationStage::Preset {
+                    forbidden: GateSet::EMPTY,
+                },
+                &target_options(options),
+                num_chunks,
+                observer,
+            )?
+        };
+        return finish(result, GateSet::EMPTY);
+    }
     let mut result = native;
     let mut forbidden = GateSet::EMPTY;
     let mut decomposed = false;
@@ -1396,14 +1528,7 @@ pub fn optimize_with(
         )?;
     }
 
-    check_output_invariants(circuit, &result, forbidden);
-    let report = Report {
-        input,
-        baseline: input,
-        output: Metrics::of(&result),
-        numerical: crate::angle_stats::NumericalReport::collected(circuit, options, &counters),
-    };
-    Ok((result, report))
+    finish(result, forbidden)
 }
 
 #[cfg(test)]

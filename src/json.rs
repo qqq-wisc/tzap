@@ -324,6 +324,11 @@ fn options_value(options: &Options, run: &RunInfo<'_>) -> Value {
         ),
         ("decompose_cz", Value::Bool(options.decompose_cz)),
         ("decompose_ccx", Value::Bool(options.decompose_ccx)),
+        (
+            "to_clifford_t",
+            Value::Bool(options.converts_to_clifford_t()),
+        ),
+        ("keep_ccx", Value::Bool(options.keep_ccx)),
         ("rz_epsilon", Value::Float(options.rz_epsilon)),
         ("parallel", Value::Bool(options.parallel)),
         (

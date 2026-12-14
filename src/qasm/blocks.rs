@@ -161,7 +161,7 @@ impl Block {
             readouts: std::mem::take(&mut self.readouts),
             legacy: Some(Emission {
                 guard: self.guard.take(),
-                library,
+                library: library || program.strict,
             }),
             force: false,
             angle_widths: Default::default(),

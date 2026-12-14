@@ -76,6 +76,8 @@ def optimize_qasm(
     decompose_rz: bool = False,
     decompose_cz: bool = False,
     decompose_ccx: bool = False,
+    to_clifford_t: bool = False,
+    keep_ccx: bool = False,
     inline_custom_gates: bool = False,
     include_paths: list[str] | None = None,
     rz_epsilon: float = 1e-10,
@@ -97,6 +99,11 @@ def optimize_qasm(
     ``decompose_ccx`` lowers CCX and CCZ. Both options leave CH and CSWAP native.
     ``superopt_gates`` is
     ``"auto"``, ``"base"``, or an explicit comma-separated synthesis basis.
+
+    ``to_clifford_t`` requires every executable unitary gate to be in
+    H, X, Z, S, Sdg, T, Tdg, CX. ``keep_ccx`` also permits CCX and CCZ.
+    Rotation synthesis uses ``rz_epsilon`` per gate. Unresolved rotations
+    and unsupported operations raise an optimization error.
 
     The program frontend preserves control flow and applies passes to gate
     sequences within basic blocks. Counts sum native operations statically.
@@ -125,6 +132,8 @@ def optimize_qasm(
         decompose_rz=decompose_rz,
         decompose_cz=decompose_cz,
         decompose_ccx=decompose_ccx,
+        to_clifford_t=to_clifford_t,
+        keep_ccx=keep_ccx,
         inline_custom_gates=inline_custom_gates,
         include_paths=include_paths,
         rz_epsilon=rz_epsilon,

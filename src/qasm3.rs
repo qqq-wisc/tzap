@@ -56,6 +56,14 @@ pub fn parse(source: &str) -> Result<Program<'_>, String> {
 /// Parse a resolved program. Request expansion of supported gate calls
 /// before forming the circuits used by all optimization passes.
 pub fn parse_with_options(source: &str, inline_custom_gates: bool) -> Result<Program<'_>, String> {
+    parse_mode(source, inline_custom_gates, false)
+}
+
+pub(crate) fn parse_mode(
+    source: &str,
+    inline_custom_gates: bool,
+    strict: bool,
+) -> Result<Program<'_>, String> {
     let v31 = match qasm::version(source, true) {
         Ok("3" | "3.0") => false,
         Ok("3.1") | Err(_) => true,
@@ -75,6 +83,10 @@ pub fn parse_with_options(source: &str, inline_custom_gates: bool) -> Result<Pro
     p.observes_duration = (source.contains("durationof") || source.contains("box"))
         && qasm::observes_duration(source, v31).is_ok();
     p.inline = inline_custom_gates;
+    p.strict = strict;
+    if strict && p.observes_duration && qasm::has_durationof(source, v31).is_ok() {
+        return Err("cannot verify gates inside durationof expressions".into());
+    }
     // A defcal can change the meaning of an otherwise standard invocation.
     let mut scope = wires::Scope::default();
     for s in &block {
@@ -82,8 +94,102 @@ pub fn parse_with_options(source: &str, inline_custom_gates: bool) -> Result<Pro
             scope.blocked.insert(name);
         }
     }
+    // A builtin U may become a named gate. If a library directive comes
+    // later, lower() will suppress the duplicate at its original position.
+    if strict
+        && let Some(first) = block.first()
+        && block
+            .iter()
+            .take_while(|s| !matches!(s.kind, Kind::Include("stdgates.inc")))
+            .any(contains_call)
+    {
+        if let Some(name) = block
+            .iter()
+            .filter_map(|s| s.kind.binding())
+            .find(|n| operation::is_standard(n))
+        {
+            return Err(format!("stdgates.inc would conflict with '{name}'"));
+        }
+        let pos = first.span.start;
+        p.overrides
+            .push((pos..pos, "include \"stdgates.inc\";\n".into()));
+        scope.standard = true;
+    }
     p.lower(&block, scope, true)?;
     Ok(p)
+}
+
+fn contains_call(stmt: &syntax::Statement<'_>) -> bool {
+    match &stmt.kind {
+        Kind::Call(_) => true,
+        Kind::Branches(arms) => arms.iter().flatten().any(contains_call),
+        Kind::For(_, body) | Kind::Subroutine(_, _, body) | Kind::Boxed(body) => {
+            body.iter().any(contains_call)
+        }
+        _ => false,
+    }
+}
+
+/// Check actual emitted instructions, including unoptimized source spans.
+/// A region's gate set alone says nothing about timed or unresolved calls.
+pub(crate) fn check_basis(
+    source: &str,
+    basis: crate::circuit::GateSet,
+    v31: bool,
+) -> Result<(), String> {
+    fn check(
+        source: &str,
+        block: &syntax::Block<'_>,
+        basis: crate::circuit::GateSet,
+    ) -> Result<(), String> {
+        for stmt in block {
+            let error = |reason: String| {
+                format!(
+                    "line {}: {reason}",
+                    1 + source[..stmt.span.start].matches('\n').count()
+                )
+            };
+            match &stmt.kind {
+                Kind::Call(call) => {
+                    let allowed = call.params.is_empty()
+                        && match call.modifiers.as_slice() {
+                            [] => GateKind::parse(call.name)
+                                .is_some_and(|g| basis.contains(g) && g != GateKind::Ccz),
+                            [("ctrl", Some("2"))] if call.name == "z" => {
+                                basis.contains(GateKind::Ccz)
+                            }
+                            _ => false,
+                        };
+                    if !allowed {
+                        return Err(error(format!(
+                            "cannot lower '{}' to the requested basis",
+                            call.name
+                        )));
+                    }
+                }
+                Kind::Branches(arms) => {
+                    for arm in arms {
+                        check(source, arm, basis)?;
+                    }
+                }
+                Kind::For(_, body) | Kind::Subroutine(_, _, body) | Kind::Boxed(body) => {
+                    check(source, body, basis)?
+                }
+                Kind::OpaqueQuantum | Kind::GlobalPhase(_) => {
+                    return Err(error(
+                        "unsupported timed, phase or calibration operation".into(),
+                    ));
+                }
+                Kind::Definition(_) | Kind::NativeCcz => {
+                    return Err(error("unresolved gate definition".into()));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    let block = qasm::program(source, v31).map_err(|err| format!("invalid output: {err}"))?;
+    check(source, &block, basis)
 }
 
 impl Program<'_> {
@@ -101,6 +207,10 @@ impl Program<'_> {
         if !scope.standard && name != "U" {
             replacement.push_str("include \"stdgates.inc\";");
             scope.standard = true;
+        }
+        if self.strict {
+            self.overrides.push((stmt.span.clone(), replacement));
+            return;
         }
         // These internal spellings are absent from stdgates.inc. Keep
         // unrewritten calls (including in timed blocks) well defined.

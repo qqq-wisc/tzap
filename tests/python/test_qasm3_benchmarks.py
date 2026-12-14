@@ -328,3 +328,32 @@ if root := os.getenv("TZAP_QASM3_BENCHMARKS"):
         actual = tzap.optimize_qasm(source, level="O3", inline_custom_gates=True)
         assert "rccx q[" not in actual.qasm
         assert normalized(expected.qasm) == normalized(actual.qasm)
+
+    @pytest.mark.parametrize("keep", [False, True])
+    @pytest.mark.parametrize(
+        "path", files, ids=[f"{p.parent.name}/{p.name}" for p in files]
+    )
+    def test_external_clifford_t(path, keep):
+        source = path.read_text(encoding="utf-8")
+        result = tzap.optimize_qasm(
+            source, level="O3", to_clifford_t=True, keep_ccx=keep
+        )
+
+        def readouts(text):
+            return re.findall(
+                r"(?:\w+(?:\[\d+\])?=)?(?:measure|reset)[^;]+;|if\([^)]+\)",
+                "".join(text.split()),
+            )
+
+        assert readouts(source) == readouts(result.qasm)
+        assert "gate rccx" not in result.qasm and "rccx q[" not in result.qasm
+        # Reparse the text without asking for any further decompositions.
+        parsed = tzap.optimize_qasm(result.qasm, passes=["CancelGates"])
+        assert parsed.report.input.rz == 0
+        allowed = {"h", "x", "z", "s", "sdg", "t", "tdg", "cx", "reset", "measure"}
+        if keep:
+            allowed.update(("ccx", "ctrl(2) @ z"))
+        for name in re.findall(
+            r"(?:^|[;{}])\s*((?:ctrl\(2\) @ )?\w+)\s+q\[", result.qasm
+        ):
+            assert name in allowed

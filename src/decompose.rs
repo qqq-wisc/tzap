@@ -101,6 +101,58 @@ pub(crate) fn cswap_terms(control: Qubit, first: Qubit, second: Qubit) -> [Gate;
     ]
 }
 
+/// Exact up to global phase. Apply only to complete, uncontrolled operations.
+pub(crate) fn fixed_terms(gate: &Gate) -> Option<smallvec::SmallVec<[Gate; 12]>> {
+    let mut terms = smallvec::SmallVec::new();
+    match gate {
+        Gate::y(q) => terms.extend([Gate::z(*q), Gate::x(*q)]),
+        Gate::sx(q) => terms.extend([Gate::h(*q), Gate::s(*q), Gate::h(*q)]),
+        // S·X·S† = Y on the target.
+        Gate::cy { control, target } => terms.extend([
+            Gate::sdg(*target),
+            Gate::cnot {
+                control: *control,
+                target: *target,
+            },
+            Gate::s(*target),
+        ]),
+        Gate::ch { control, target } => {
+            // H = Ry(pi/4) Z Ry(-pi/4). Conjugate CZ on the target only.
+            let q = *target;
+            terms.extend([
+                Gate::sdg(q),
+                Gate::h(q),
+                Gate::tdg(q),
+                Gate::h(q),
+                Gate::s(q),
+                Gate::cz {
+                    control: *control,
+                    target: q,
+                },
+                Gate::sdg(q),
+                Gate::h(q),
+                Gate::t(q),
+                Gate::h(q),
+                Gate::s(q),
+            ]);
+        }
+        Gate::cswap {
+            control,
+            first,
+            second,
+        } => {
+            terms.extend(cswap_terms(*control, *first, *second));
+        }
+        Gate::swap(a, b) => {
+            for (control, target) in [(*a, *b), (*b, *a), (*a, *b)] {
+                terms.push(Gate::cnot { control, target });
+            }
+        }
+        _ => return None,
+    }
+    Some(terms)
+}
+
 // --- CZ decomposition --------------------------------------------------------
 
 /// Explicitly lower CZ gates for backends that only accept H and CNOT.

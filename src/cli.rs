@@ -214,18 +214,24 @@ fn parse_usize_arg(args: &[String], i: usize, flag_name: &str) -> usize {
     value
 }
 
-/// Take the next argument as a string value for `flag_name`, exiting if
-/// there isn't one or if it's empty.
-fn parse_string_arg(args: &[String], i: usize, flag_name: &str, what: &str) -> String {
+/// A missing path must never consume the next flag as a filename.
+/// Use ./ for a literal path starting with a dash. A bare - is a stream.
+fn parse_path_arg(args: &[String], i: usize, flag_name: &str, what: &str) -> String {
     match args.get(i) {
-        Some(value) if !value.is_empty() => value.clone(),
+        Some(value) if value == STREAM_PATH || (!value.is_empty() && !value.starts_with('-')) => {
+            value.clone()
+        }
+        Some(value) if value.starts_with('-') => arg_error(format!(
+            "{flag_name} requires {what}, got '{value}' (use ./ for a path starting with '-')"
+        )),
         _ => arg_error(format!("{flag_name} requires {what}")),
     }
 }
 
 /// Every long flag that takes a separate value, and so may also be written
 /// `--flag=value` (see [`split_flag_values`]).
-const VALUE_FLAGS: [&str; 10] = [
+const VALUE_FLAGS: [&str; 11] = [
+    "--include-path",
     "--epsilon",
     "--pbc-expansion-budget",
     "--pbc-max-weight",
@@ -277,6 +283,8 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
     let mut inline_custom_gates = false;
     let mut include_paths = Vec::new();
     let mut decompose_ccx = false;
+    let mut to_clifford_t = false;
+    let mut keep_ccx = false;
     let mut rz_epsilon: f64 = DEFAULT_RZ_EPSILON;
     let mut parallel: Option<bool> = None;
     let mut passes: Option<Vec<PassName>> = None;
@@ -309,7 +317,7 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
             "--inline-custom-gates" => inline_custom_gates = true,
             "-I" | "--include-path" => {
                 i += 1;
-                include_paths.push(std::path::PathBuf::from(parse_string_arg(
+                include_paths.push(std::path::PathBuf::from(parse_path_arg(
                     &args,
                     i,
                     "--include-path",
@@ -321,12 +329,16 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
             }
             "--decompose-cz" => decompose_cz = true,
             "--decompose-ccx" => decompose_ccx = true,
+            "--to-clifford-t" => to_clifford_t = true,
+            "--keep-ccx" => keep_ccx = true,
             "--superopt-gates" => {
                 i += 1;
-                let value =
-                    parse_string_arg(&args, i, "--superopt-gates", "a basis mode or gate list");
+                let value = args
+                    .get(i)
+                    .filter(|v| !v.starts_with('-'))
+                    .map_or("", String::as_str);
                 superopt_gates =
-                    SuperOptGates::parse(&value).unwrap_or_else(|error| arg_error(error));
+                    SuperOptGates::parse(value).unwrap_or_else(|error| arg_error(error));
             }
             "--epsilon" => {
                 i += 1;
@@ -343,13 +355,21 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
                 rz_epsilon = value;
             }
             "--passes" => {
-                i += 1;
-                let list = args.get(i).unwrap_or_else(|| {
+                if passes.is_some() {
                     arg_error(
-                        "--passes requires a comma-separated list of pass names \
+                        "--passes was given more than once. Combine all passes in one comma-separated list",
+                    );
+                }
+                i += 1;
+                let list = args
+                    .get(i)
+                    .filter(|s| !s.starts_with('-'))
+                    .unwrap_or_else(|| {
+                        arg_error(
+                            "--passes requires a comma-separated list of pass names \
                          (e.g. --passes CancelGates,PhaseFoldRand)",
-                    )
-                });
+                        )
+                    });
                 let mut list = list.clone();
                 while let Some(next) = args.get(i + 1) {
                     if next.starts_with('-') || !looks_like_pass_list_fragment(next) {
@@ -372,12 +392,7 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
             "--json" => json = true,
             "--cache-dir" => {
                 i += 1;
-                cache_dir = Some(parse_string_arg(
-                    &args,
-                    i,
-                    "--cache-dir",
-                    "a directory path",
-                ));
+                cache_dir = Some(parse_path_arg(&args, i, "--cache-dir", "a directory path"));
             }
             "--cache-info" => cache_info = true,
             "--clear-cache" => clear_cache = true,
@@ -395,9 +410,12 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
             }
             "--visualize-pbc" => {
                 i += 1;
-                visualize_pbc = Some(args.get(i).cloned().unwrap_or_else(|| {
-                    arg_error("--visualize-pbc requires an output SVG file path")
-                }));
+                visualize_pbc = Some(parse_path_arg(
+                    &args,
+                    i,
+                    "--visualize-pbc",
+                    "an output SVG file path",
+                ));
             }
             "--pbc-expansion-budget" => {
                 i += 1;
@@ -419,11 +437,7 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
             }
             "-o" => {
                 i += 1;
-                output_path = Some(
-                    args.get(i)
-                        .cloned()
-                        .unwrap_or_else(|| arg_error("-o requires an output file path")),
-                );
+                output_path = Some(parse_path_arg(&args, i, "-o", "an output file path"));
             }
             // Hidden: not listed in --help, for experimentation with SuperOpt's
             // window/MURM bounds without a rebuild.
@@ -508,6 +522,16 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
                  it only reports on or clears tzap's on-disk cache"
             ));
         }
+        if to_clifford_t
+            || keep_ccx
+            || passes
+                .as_ref()
+                .is_some_and(|p| p.contains(&PassName::ToCliffordT))
+        {
+            arg_error(format!(
+                "{flag} cannot be combined with --to-clifford-t, --keep-ccx or the ToCliffordT pass"
+            ));
+        }
         return Opts {
             action: if cache_info {
                 Action::CacheInfo
@@ -523,7 +547,7 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
         arg_error(
             "missing required <input.qasm> argument\n\n  \
              Usage: tzap <input.qasm> [-o output.qasm] [-O1|-O2|-O3|-Osuper] \
-             [--decompose-ccx] [--decompose-cz] [--decompose-rotations] [--passes <list>] \
+             [--to-clifford-t [--keep-ccx]] [--decompose-ccx] [--decompose-cz] [--decompose-rotations] [--passes <list>] \
              [--parallel|--no-parallel] [--fixpoint]\n  \
              Pass - to read the circuit from stdin.\n  \
              Run `tzap --help` for the full option list.",
@@ -532,6 +556,22 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
 
     if optimization_level.is_some() && (passes.is_some() || fixpoint) {
         arg_error("-O1, -O2, -O3, and -Osuper cannot be combined with --passes or --fixpoint");
+    }
+    if keep_ccx
+        && !(to_clifford_t
+            || passes
+                .as_ref()
+                .is_some_and(|p| p.contains(&PassName::ToCliffordT)))
+    {
+        arg_error("--keep-ccx requires --to-clifford-t or ToCliffordT");
+    }
+    if keep_ccx
+        && (decompose_ccx
+            || passes
+                .as_ref()
+                .is_some_and(|p| p.contains(&PassName::DecomposeToffoli)))
+    {
+        arg_error("--keep-ccx conflicts with --decompose-ccx or DecomposeToffoli");
     }
     if passes.is_some() && (decompose_rotations || decompose_cz || decompose_ccx) {
         arg_error(
@@ -572,9 +612,13 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
     let gate_opts_off = to_pbc && optimization_level.is_none() && passes.is_none() && !fixpoint;
     if gate_opts_off {
         let requested = [
-            (decompose_ccx, PassName::DecomposeToffoli),
-            (decompose_cz, PassName::DecomposeCz),
-            (decompose_rotations, PassName::DecomposeRotations),
+            (to_clifford_t, PassName::ToCliffordT),
+            (decompose_ccx && !to_clifford_t, PassName::DecomposeToffoli),
+            (decompose_cz && !to_clifford_t, PassName::DecomposeCz),
+            (
+                decompose_rotations && !to_clifford_t,
+                PassName::DecomposeRotations,
+            ),
         ];
         passes = Some(requested.iter().filter(|r| r.0).map(|r| r.1).collect());
         (decompose_ccx, decompose_cz, decompose_rotations) = (false, false, false);
@@ -590,6 +634,20 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
         arg_error(
             "--pbc-max-weight bounds PBC output — combine it with --to-pbc or --visualize-pbc",
         );
+    }
+    if let (Some(output), Some(svg)) = (&output_path, &visualize_pbc)
+        && output != STREAM_PATH
+    {
+        // Existing destinations can have multiple spellings. Normalize
+        // relative paths even if neither file has been created yet.
+        let destination = |name: &str| {
+            std::fs::canonicalize(name)
+                .or_else(|_| std::path::absolute(name))
+                .unwrap_or_else(|_| name.into())
+        };
+        if destination(output) == destination(svg) {
+            arg_error("--visualize-pbc and the circuit output (-o) require different files");
+        }
     }
     // Two writers, one stream: whichever won, the other's output would be
     // interleaved into it and neither would parse. Better to say so than to
@@ -644,6 +702,8 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
                 decompose_rz: false,
                 decompose_cz,
                 decompose_ccx,
+                to_clifford_t,
+                keep_ccx,
                 rz_epsilon,
                 // Only what was asked for outright; [`Run::resolve_parallel`]
                 // settles the rest once the circuit's size is known.
@@ -710,7 +770,15 @@ fn print_help(ui: &Ui) {
         "    {bold}--decompose-rotations{reset}   Decompose P, Rz/Rx/Ry, CP, and CRz/CRx/CRy into Clifford+T\n"
     ));
     out.push_str("                     --decompose-rz is a compatibility alias.\n");
-    out.push_str(&format!("    {bold}--epsilon{reset} <eps>  Approximation epsilon for --decompose-rotations (default: 1e-10)\n"));
+    out.push_str(&format!(
+        "    {bold}--to-clifford-t{reset}  Convert all gates to H, X, Z, S, Sdg, T, Tdg and CX\n"
+    ));
+    out.push_str(&format!(
+        "    {bold}--keep-ccx{reset}       Allow CCX and CCZ with --to-clifford-t or ToCliffordT\n"
+    ));
+    out.push_str(&format!(
+        "    {bold}--epsilon{reset} <eps>  Rotation synthesis epsilon (default: 1e-10)\n"
+    ));
     out.push_str(&format!(
         "    {bold}--superopt-gates{reset} <basis>  MURM basis: auto (default), base, or a\n"
     ));
@@ -728,7 +796,7 @@ fn print_help(ui: &Ui) {
     out.push_str(&format!("    {bold}--passes{reset} <list>  Run these passes in order, overriding the default pipeline\n"));
     out.push_str("                     (see PASSES). Excludes --decompose-* — list the\n");
     out.push_str("                     corresponding decomposition pass names directly.\n");
-    out.push_str("                     --epsilon still configures DecomposeRotations.\n");
+    out.push_str("                     --to-clifford-t converts last unless ToCliffordT is listed.\n                     --epsilon configures both rotation synthesis passes.\n");
     out.push_str(&format!(
         "    {bold}--fixpoint{reset}       Repeat the pipeline until gate count stops decreasing\n"
     ));

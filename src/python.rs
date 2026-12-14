@@ -124,6 +124,8 @@ fn positive_bound(value: Option<usize>, name: &str) -> PyResult<Option<usize>> {
     decompose_rz = false,
     decompose_cz = false,
     decompose_ccx = false,
+    to_clifford_t = false,
+    keep_ccx = false,
     inline_custom_gates = false,
     include_paths = None,
     rz_epsilon = crate::optimize::DEFAULT_RZ_EPSILON,
@@ -144,6 +146,8 @@ fn _optimize_qasm(
     decompose_rz: bool,
     decompose_cz: bool,
     decompose_ccx: bool,
+    to_clifford_t: bool,
+    keep_ccx: bool,
     inline_custom_gates: bool,
     include_paths: Option<Vec<std::path::PathBuf>>,
     rz_epsilon: f64,
@@ -174,6 +178,8 @@ fn _optimize_qasm(
         decompose_rz,
         decompose_cz,
         decompose_ccx,
+        to_clifford_t,
+        keep_ccx,
         rz_epsilon,
         parallel,
         superopt: SuperOptBounds {
@@ -184,6 +190,9 @@ fn _optimize_qasm(
         superopt_gates: SuperOptGates::parse(superopt_gates).map_err(PyValueError::new_err)?,
     };
 
+    options
+        .conversion()
+        .map_err(|e| PyValueError::new_err(e.to_string()))?;
     let circuit = match crate::program::Input::classify(qasm) {
         crate::program::Input::Flat(c) => c,
         crate::program::Input::Program(version) => {

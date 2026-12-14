@@ -414,7 +414,8 @@ fn toffolis(circuit: &Circuit) -> usize {
 /// Diagnose resets, repeated operands and rotations that need synthesis
 /// before starting the optimizer.
 fn check_pbc_input(ui: &Ui, run: &Run, circuit: &Circuit) {
-    let decomposes_rz = run.options.decompose_rotations_enabled()
+    let decomposes_rz = run.options.converts_to_clifford_t()
+        || run.options.decompose_rotations_enabled()
         || run
             .options
             .passes
@@ -900,7 +901,9 @@ fn main() {
         env!("CARGO_PKG_VERSION"),
         ui.reset()
     ));
-    let bare_pbc = run.to_pbc && run.options.passes.as_ref().is_some_and(Vec::is_empty);
+    let bare_pbc = run.to_pbc
+        && !run.options.converts_to_clifford_t()
+        && run.options.passes.as_ref().is_some_and(Vec::is_empty);
     let (source, bytes, parse_start) = read_input(&ui, &run.input_path);
     let input = if run.to_pbc || run.visualize_pbc.is_some() {
         tzap::program::Input::for_conversion(&source)
@@ -957,7 +960,7 @@ fn main() {
         (Terminal::new(ui, json), None)
     };
     let ui = pbc_ui.as_ref().unwrap_or(&observer.ui);
-    let (result, report) = if run.options.passes.as_ref().is_some_and(Vec::is_empty) {
+    let (result, report) = if bare_pbc {
         // `--to-pbc` alone with no decompositions: nothing for the gate
         // pipeline to do.
         let metrics = Metrics::of(&parsed.circuit);
