@@ -104,9 +104,6 @@ $ tzap benchmarks/feynman/hwb12.qasm -o optimized.qasm
 tzap benchmarks/feynman/hwb12.qasm -O1 -o optimized.qasm
 ```
 
-`PhaseFoldPauli` folds native P/RX/RY/RZ rotations across commuting operations.
-It retains exact pi fractions and declines numeric sums that add rounding.
-
 **Optional decomposition**
 
 ```bash
@@ -137,8 +134,7 @@ Use `--to-pbc` to convert a circuit to PBC and optimize its Pauli rotations:
 tzap input.qasm --to-pbc -o output.pbc
 ```
 
-CH and CSWAP convert directly. See the [PBC guide](docs/pbc.md) for supported
-gates, options, and examples.
+See the [PBC guide](docs/pbc.md) for supported gates, options, and examples.
 
 ## Circuit support
 
