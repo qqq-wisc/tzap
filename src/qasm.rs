@@ -485,19 +485,10 @@ fn for_each_emitted_inner(gate: &Gate, f: &mut dyn FnMut(&Gate)) {
             first,
             second,
         } => {
-            // CSWAP is absent from the original qelib1.inc. Preserve roles and
-            // every branch phase with this exact expansion.
-            let cx = Gate::cnot {
-                control: *first,
-                target: *second,
-            };
-            f(&cx);
-            f(&Gate::ccx {
-                control1: *control,
-                control2: *second,
-                target: *first,
-            });
-            f(&cx);
+            // CSWAP is absent from the original qelib1.inc.
+            for term in crate::decompose::cswap_terms(*control, *first, *second) {
+                f(&term);
+            }
         }
         _ => f(gate),
     }

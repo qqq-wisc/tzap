@@ -93,8 +93,9 @@ def optimize_qasm(
 
     Native ``ccx``, ``ccz``, ``cz``, phase gates, and rotations are preserved unless
     their matching ``decompose_*`` option is enabled. ``decompose_rotations``
-    lowers P, RZ/RX/RY, CP, CRZ/CRX/CRY, and CH; ``decompose_rz`` is a compatibility alias.
-    ``decompose_ccx`` also lowers CSWAP. ``superopt_gates`` is
+    lowers P, RZ/RX/RY, CP, and CRZ/CRX/CRY. ``decompose_rz`` is a compatibility alias.
+    ``decompose_ccx`` lowers CCX and CCZ. Both options leave CH and CSWAP native.
+    ``superopt_gates`` is
     ``"auto"``, ``"base"``, or an explicit comma-separated synthesis basis.
 
     The program frontend preserves control flow and applies passes to gate

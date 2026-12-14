@@ -27,14 +27,15 @@ impl Pass<Result<PbcCircuit, PbcError>> for ToPbc {
     }
 }
 
-/// Convert Clifford+T, CZ, CCX, CCZ, and measurements to logical PBC.
+/// Convert Clifford+T, CZ, CCX, CCZ, CH, CSWAP, and measurements to logical PBC.
 /// Measurements may appear anywhere: each measures the current image of Z
 /// and leaves the frame unchanged. Resets are rejected. Arbitrary Rz must be
 /// decomposed by the caller first. The output frame is retained to preserve
 /// quantum outputs, including circuits with no or partial measurements.
 ///
-/// Time and space are O(G + Q): each gate creates at most four shared Pauli
-/// nodes and seven PBC operations, while updating only O(1) frame references.
+/// Time and space are O(G + Q) without a weight bound. After exact lowering,
+/// each gate creates at most four shared Pauli nodes and seven PBC operations,
+/// while updating only O(1) frame references.
 /// No axis is expanded, no algebraic equality is checked, and the frame is
 /// never rescanned. The initial arena contains one identity and two leaves per
 /// qubit. Classical-bit counts
@@ -107,11 +108,10 @@ pub fn to_pbc(circuit: &Circuit, max_weight: Option<NonZeroUsize>) -> Result<Pbc
     convert(circuit, max_weight)
 }
 
-/// Whether `gate` must be decomposed before [`to_pbc`] accepts it: CH, CSWAP,
-/// and rotations other than exact quarter turns (and, when controlled,
-/// Clifford angles). The [`PbcError::UnsupportedGate`] message names the pass.
+/// Whether a rotation needs synthesis before [`to_pbc`] accepts it.
+/// Exact quarter turns and controlled Clifford angles convert directly.
 pub fn needs_decomposition(gate: &Gate) -> bool {
-    pbc_terms(gate).is_none() && super::decomposition_pass(gate.kind()).is_some()
+    super::decomposition_pass(gate.kind()).is_some() && pbc_terms(gate).is_none()
 }
 
 /// Gates the converter takes directly.
@@ -136,8 +136,8 @@ fn accepted(gate: &Gate) -> bool {
 type Terms = SmallVec<[Gate; 12]>;
 
 /// Exact expansion into accepted gates, up to global phase (which PBC drops):
-/// Clifford gates the converter lacks, quarter-turn rotations, and controlled
-/// rotations whose exact expansion is Clifford. `None` means take `gate` as is
+/// fixed gates, quarter-turn rotations, and controlled rotations at
+/// Clifford angles. `None` means take `gate` as is
 /// (or reject it in `validate`).
 fn pbc_terms(gate: &Gate) -> Option<Terms> {
     let mut terms = Terms::new();
@@ -153,6 +153,33 @@ fn pbc_terms(gate: &Gate) -> Option<Terms> {
             },
             Gate::s(*target),
         ]),
+        Gate::ch { control, target } => {
+            // H = Ry(pi/4) Z Ry(-pi/4). Conjugate CZ on the target only.
+            let q = *target;
+            terms.extend([
+                Gate::sdg(q),
+                Gate::h(q),
+                Gate::tdg(q),
+                Gate::h(q),
+                Gate::s(q),
+                Gate::cz {
+                    control: *control,
+                    target: q,
+                },
+                Gate::sdg(q),
+                Gate::h(q),
+                Gate::t(q),
+                Gate::h(q),
+                Gate::s(q),
+            ]);
+        }
+        Gate::cswap {
+            control,
+            first,
+            second,
+        } => {
+            terms.extend(crate::decompose::cswap_terms(*control, *first, *second));
+        }
         Gate::swap(a, b) => {
             for (control, target) in [(*a, *b), (*b, *a), (*a, *b)] {
                 terms.push(Gate::cnot { control, target });

@@ -108,45 +108,36 @@ fn rotations_flags_and_explicit_pass_aliases_lower_phases_and_all_rotations() {
 }
 
 #[test]
-fn cswap_and_ch_are_removed_by_flags_and_explicit_decomposition_passes() {
-    let dir = tempfile::tempdir().unwrap();
-    for (name, gate, flag, pass, forbidden) in [
-        (
-            "cswap",
-            "cswap q[0],q[1],q[2];",
-            "--decompose-ccx",
-            "DecomposeToffoli",
-            "ccx ",
-        ),
-        (
-            "ch",
-            "ch q[1],q[0];",
-            "--decompose-rotations",
-            "DecomposeRotations",
-            "ch ",
-        ),
+fn decomposition_flags_and_explicit_passes_preserve_ch_and_cswap() {
+    let body = "ch q[1],q[0]; cswap q[0],q[1],q[2];";
+    for mode in [
+        &["-O1", "--decompose-ccx", "--decompose-rotations"][..],
+        &["-O3", "--decompose-ccx", "--decompose-rz", "--parallel"],
+        &["--passes", "DecomposeToffoli,DecomposeRotations"],
+        &["--passes", "DecomposeToffoli,DecomposeRz", "--parallel"],
     ] {
-        let input = dir.path().join(format!("{name}.qasm"));
-        let output = dir.path().join("output.qasm");
-        fs::write(&input, format!("OPENQASM 2.0; qreg q[3]; {gate}")).unwrap();
-        for mode in [
-            vec!["-O1", flag],
-            vec!["-O3", flag],
-            vec!["-O3", "--parallel", flag],
-            vec!["--passes", pass],
-            vec!["--passes", pass, "--parallel"],
+        let mut args = vec!["-", "-q", "-o", "-"];
+        args.extend_from_slice(mode);
+        for header in [
+            "OPENQASM 2.0; include \"qelib1.inc\"; qreg q[3];",
+            "OPENQASM 3.1; include \"stdgates.inc\"; qubit[3] q;",
         ] {
-            let mut args = vec![input.to_str().unwrap(), "-o", output.to_str().unwrap()];
-            args.extend_from_slice(&mode);
-            let run = tzap_run(&args);
-            assert_success(&run, &format!("{name}: {mode:?}"));
-            let written = fs::read_to_string(&output).unwrap();
-            assert!(!written.contains(forbidden), "{mode:?}: {written}");
-            assert!(
-                !written.contains(&format!("{name} ")),
-                "{mode:?}: {written}"
-            );
-            assert!(tzap::qasm::parse(&written).is_ok());
+            let src = format!("{header} {body}");
+            let written = support::Tzap::new(&args).stdin(&src).run().ok(&src).stdout;
+            assert!(written.contains("ch "), "{mode:?}: {written}");
+            if header.starts_with("OPENQASM 3") {
+                assert!(written.contains("cswap "), "{mode:?}: {written}");
+                assert!(!written.contains("ccx "), "{mode:?}: {written}");
+            } else {
+                // The QASM 2 writer spells CSWAP as CX, CCX, CX.
+                let parsed = tzap::qasm::parse(&written).unwrap();
+                let expected = tzap::qasm::parse(
+                    "OPENQASM 2.0; qreg q[3]; ch q[1],q[0]; cx q[1],q[2];
+                     ccx q[0],q[2],q[1]; cx q[1],q[2];",
+                )
+                .unwrap();
+                assert_eq!(parsed.gates(), expected.gates(), "{mode:?}: {written}");
+            }
         }
     }
 }

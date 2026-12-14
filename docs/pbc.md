@@ -27,10 +27,10 @@ optionally followed by the rotation optimizer `PbcOpt`:
 tzap input.qasm --passes CancelGates,ToPbc,PbcOpt -o output.pbc
 ```
 
-Clifford gates (including Y, SX, CY, and SWAP), T, CCX, CCZ, single-qubit
+Clifford gates (including Y, SX, CY, and SWAP), T, CCX, CCZ, CH, CSWAP, single-qubit
 rotations by exact multiples of π/4, and controlled rotations at Clifford angles
-(multiples of π) convert directly. The input must have no resets. CH and other
-rotations need `--decompose-rotations`, and CSWAP needs `--decompose-ccx`.
+(multiples of π) convert directly. The input must have no resets. Other
+numeric rotations need `--decompose-rotations`.
 Measurements may appear anywhere, including mid-circuit. tzap checks these
 right after parsing, naming the offending gate, before any other work.
 
@@ -241,7 +241,3 @@ measure q[3] -> c[3];
 draws as
 
 ![PBC drawing of Litinski's Fig. 4 circuit](pbc-litinski-fig4.svg)
-
-Native P/RX/RY/RZ and controlled phase/rotation gates require rotation
-decomposition before conversion. Y/SX/SWAP/CY/CH/CSWAP transfer rules are not
-implemented; convert these gates to the supported basis first.

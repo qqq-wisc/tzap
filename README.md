@@ -109,17 +109,14 @@ It retains exact pi fractions and declines numeric sums that add rounding.
 
 **Optional decomposition**
 
-CCX, CCZ, CZ, phase gates, and ordinary/controlled rotations stay native by default. To decompose them, use:
+| Flag | Gates | Decomposition |
+|---|---|---|
+| `--decompose-ccx` | CCX, CCZ | Clifford+T |
+| `--decompose-cz` | CZ | H, CX, H |
+| `--decompose-rotations` | P, Rx, Ry, Rz and their controlled forms | Clifford+T |
 
-- `--decompose-ccx` to decompose CCX, CCZ, and CSWAP
-- `--decompose-cz` to decompose CZ into CX+H
-- `--decompose-rotations` to decompose P, Rz/Rx/Ry, CP, and CRz/CRx/CRy via gridsynth, and CH exactly
-  (`--decompose-rz` remains a compatibility alias)
-
-T/Tdg metrics include exact T-equivalent phase and axis rotations, including
-the half-angle terms of controlled rotations and CH's two T gates. Rz metrics
-count remaining arbitrary-angle terms: one for P/Rz/Rx/Ry, two for CRx/CRy/CRz,
-and three for CP. These resource counts do not require decomposition flags.
+For numeric rotations, `--epsilon` sets the maximum approximation error per
+gate (default `1e-10`). Symbolic rotations stay native.
 
 **PBC circuits**
 
@@ -129,10 +126,8 @@ Use `--to-pbc` to convert a circuit to PBC and optimize its Pauli rotations:
 tzap input.qasm --to-pbc -o output.pbc
 ```
 
-Clifford gates, T, CCX/CCZ, and exact π/4-multiple rotations convert directly.
-Use `--decompose-rotations` for CH and other rotations, and `--decompose-ccx` for
-CSWAP, before PBC conversion. Resets are unsupported by PBC.
-See the [PBC guide](docs/pbc.md) for the format, options, and examples.
+CH and CSWAP convert directly. See the [PBC guide](docs/pbc.md) for supported
+gates, options, and examples.
 
 ## Circuit support
 

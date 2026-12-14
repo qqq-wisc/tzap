@@ -751,50 +751,28 @@ fn expansion_budget_flag() {
 }
 
 #[test]
-fn clifford_gates_convert_and_other_gates_name_their_decomposition_flag() {
+fn fixed_gates_convert_directly_and_rotations_name_their_decomposition_flag() {
     let convert = |body: &str, flags: &[&str]| {
-        let mut args = vec!["-", "-o", "-", "--to-pbc", "--passes", "CancelGates"];
+        let mut args = vec!["-", "-o", "-", "--to-pbc"];
         args.extend_from_slice(flags);
         Tzap::new(&args).stdin(&qasm(3, body)).run()
     };
     for body in [
-        "y q[0];\nsx q[1];\ncy q[0],q[2];\nswap q[1],q[2];",
-        "rz(pi/2) q[0];\nrx(pi) q[1];\nry(-pi/2) q[2];\np(pi/4) q[0];",
-        "crz(pi) q[0],q[1];\ncp(pi) q[1],q[2];\ncrx(2*pi) q[2],q[0];\ncry(-pi) q[0],q[2];",
+        "y q[0]; sx q[1]; cy q[0],q[2]; swap q[1],q[2];",
+        "ch q[0],q[1]; cswap q[0],q[1],q[2];",
+        "rz(pi/2) q[0]; rx(pi) q[1]; ry(-pi/2) q[2]; p(pi/4) q[0];",
+        "crz(pi) q[0],q[1]; cp(pi) q[1],q[2]; crx(2*pi) q[2],q[0]; cry(-pi) q[0],q[2];",
     ] {
-        convert(body, &[]).ok(body);
+        convert(body, &["--passes", "CancelGates"]).ok(body);
     }
-    for (body, error, flag) in [
-        (
-            "ch q[0],q[1];",
-            "gate 1 (ch q0, q1): CH needs --decompose-rotations",
-            "--decompose-rotations",
-        ),
-        (
-            "crz(pi/2) q[0],q[1];",
-            "Rotations at non-Clifford angles need --decompose-rotations",
-            "--decompose-rotations",
-        ),
-        (
-            "h q[0];\ncswap q[0],q[1],q[2];",
-            "gate 2 (cswap q0, q1, q2): CSWAP needs --decompose-ccx",
-            "--decompose-ccx",
-        ),
-    ] {
-        let run = convert(body, &[]).failed(body);
-        assert!(run.stderr.contains(error), "{}", run.stderr);
-        let passes = if flag == "--decompose-ccx" {
-            "CancelGates,DecomposeToffoli"
-        } else {
-            "CancelGates,DecomposeRotations"
-        };
-        Tzap::new(&["-", "-o", "-", "--to-pbc", "--passes", passes])
-            .stdin(&qasm(3, body))
-            .run()
-            .ok(passes);
-        Tzap::new(&["-", "-o", "-", "--to-pbc", "-O1", flag])
-            .stdin(&qasm(3, body))
-            .run()
-            .ok(flag);
-    }
+    let body = "crz(pi/2) q[0],q[1];";
+    let run = convert(body, &["--passes", "CancelGates"]).failed(body);
+    assert!(
+        run.stderr
+            .contains("Rotations at non-Clifford angles need --decompose-rotations"),
+        "{}",
+        run.stderr
+    );
+    convert(body, &["--passes", "CancelGates,DecomposeRotations"]).ok(body);
+    convert(body, &["-O1", "--decompose-rotations"]).ok(body);
 }

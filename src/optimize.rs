@@ -164,7 +164,7 @@ impl PassName {
         (
             "DecomposeToffoli",
             PassName::DecomposeToffoli,
-            "Decompose ccx (Toffoli), ccz and cswap gates into Clifford+T",
+            "Decompose ccx (Toffoli) and ccz gates into Clifford+T",
         ),
         (
             "DecomposeCz",
@@ -174,7 +174,7 @@ impl PassName {
         (
             "DecomposeRotations",
             PassName::DecomposeRotations,
-            "Decompose P, Rz/Rx/Ry, CP, CRz/CRx/CRy and CH into Clifford+T (gridsynth; see --epsilon)",
+            "Decompose P, Rz/Rx/Ry, CP, and CRz/CRx/CRy into Clifford+T (gridsynth; see --epsilon)",
         ),
         (
             "CancelGates",
@@ -342,13 +342,13 @@ pub struct Options {
     /// consulted for pipelines that aren't already a fixpoint loop (`passes`,
     /// or [`Level::O1`]).
     pub fixpoint: bool,
-    /// Decompose P, Rz/Rx/Ry, CP, and CRz/CRx/CRy via gridsynth, and CH exactly.
+    /// Decompose P, Rz/Rx/Ry, CP, and CRz/CRx/CRy via gridsynth.
     pub decompose_rotations: bool,
     /// Compatibility option for `decompose_rotations`; also decomposes controlled rotations and phase gates.
     pub decompose_rz: bool,
     /// Decompose CZ gates into H+CX+H before optimizing.
     pub decompose_cz: bool,
-    /// Decompose CCX, CCZ and CSWAP gates into Clifford+T.
+    /// Decompose CCX and CCZ gates into Clifford+T.
     pub decompose_ccx: bool,
     /// Per-input-gate approximation epsilon for `decompose_rotations` (and its alias).
     pub rz_epsilon: f64,
@@ -1329,37 +1329,12 @@ pub fn optimize_with(
     )?;
     let mut result = native;
     let mut forbidden = GateSet::EMPTY;
-    if options.decompose_ccx {
-        forbidden = forbidden.union(GateSet::from_bits_const(
-            (1 << GateKind::Ccx as u8) | (1 << GateKind::Ccz as u8) | (1 << GateKind::Cswap as u8),
-        ));
-    }
-    if options.decompose_cz {
-        forbidden = forbidden.union(GateSet::singleton(GateKind::Cz));
-    }
-    if options.decompose_rotations_enabled() {
-        forbidden = forbidden.union(GateSet::from_kinds([
-            GateKind::Rz,
-            GateKind::Rx,
-            GateKind::Ry,
-            GateKind::P,
-            GateKind::Cp,
-            GateKind::Crx,
-            GateKind::Cry,
-            GateKind::Crz,
-            GateKind::Ch,
-        ]));
-    }
     let mut decomposed = false;
 
     let decompositions: [(bool, GateSet, StageKind, &dyn Pass); 3] = [
         (
             options.decompose_ccx,
-            GateSet::from_bits_const(
-                (1 << GateKind::Ccx as u8)
-                    | (1 << GateKind::Ccz as u8)
-                    | (1 << GateKind::Cswap as u8),
-            ),
+            GateSet::from_kinds([GateKind::Ccx, GateKind::Ccz]),
             StageKind::DecomposeCcx,
             &DecomposeToffoli,
         ),
@@ -1380,7 +1355,6 @@ pub fn optimize_with(
                 GateKind::Crx,
                 GateKind::Cry,
                 GateKind::Crz,
-                GateKind::Ch,
             ]),
             StageKind::DecomposeRotations,
             &DecomposeRotations {
@@ -1389,7 +1363,12 @@ pub fn optimize_with(
         ),
     ];
     for (requested, kinds, stage, pass) in decompositions {
-        if requested && !result.gate_set().intersection(kinds).is_empty() {
+        if !requested {
+            continue;
+        }
+        // Forbid reintroducing requested kinds even if absent at this stage.
+        forbidden = forbidden.union(kinds);
+        if !result.gate_set().intersection(kinds).is_empty() {
             observer.stage_start(stage);
             if stage == StageKind::DecomposeRotations {
                 let start = Instant::now();

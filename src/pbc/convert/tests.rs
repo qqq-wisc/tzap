@@ -717,7 +717,7 @@ fn directly_convertible_statements() -> Vec<String> {
         }
     }
     for (a, b) in [(0, 1), (1, 0), (0, 2), (2, 0), (1, 2), (2, 1)] {
-        for name in ["cx", "cz", "cy", "swap"] {
+        for name in ["cx", "cz", "cy", "swap", "ch"] {
             statements.push(format!("{name} q[{a}],q[{b}]"));
         }
         for k in -4..=4 {
@@ -734,7 +734,7 @@ fn directly_convertible_statements() -> Vec<String> {
         (2, 0, 1),
         (2, 1, 0),
     ] {
-        for name in ["ccx", "ccz"] {
+        for name in ["ccx", "ccz", "cswap"] {
             statements.push(format!("{name} q[{a}],q[{b}],q[{c}]"));
         }
     }
@@ -763,18 +763,14 @@ fn every_directly_convertible_gate_has_the_native_unitary() {
         };
         assert_pbc_matches_native(&input, bounds);
     }
-    assert_eq!(statements.len(), 483);
+    assert_eq!(statements.len(), 495);
 }
 
 #[test]
 fn every_gate_converts_after_its_suggested_decomposition() {
-    use crate::decompose::{DecomposeRotations, DecomposeToffoli};
+    use crate::decompose::DecomposeRotations;
     let prefix = "qreg q[3]; h q[0]; h q[1]; t q[1]; h q[2]; s q[2]; cx q[0],q[2];";
     for statement in [
-        "ch q[0],q[1]",
-        "ch q[2],q[0]",
-        "cswap q[0],q[1],q[2]",
-        "cswap q[2],q[0],q[1]",
         // Exact non-Clifford angles decompose without approximation.
         "crz(pi/2) q[0],q[1]",
         "crz(-3*pi/2) q[1],q[0]",
@@ -789,11 +785,7 @@ fn every_gate_converts_after_its_suggested_decomposition() {
             "{statement}"
         );
         assert!(to_pbc(&input, None).is_err(), "{statement}");
-        let decomposed = if statement.starts_with("cswap") {
-            DecomposeToffoli.run(&input)
-        } else {
-            DecomposeRotations::default().try_run(&input).unwrap()
-        };
+        let decomposed = DecomposeRotations::default().try_run(&input).unwrap();
         let pbc = to_pbc(&decomposed, None).unwrap();
         let actual =
             crate::semantics::pbc_unitary(&pbc, crate::semantics::Limits::default()).unwrap();
@@ -827,12 +819,10 @@ fn random_mixtures_of_convertible_gates_have_the_native_unitary() {
 #[test]
 fn non_clifford_gates_name_the_decomposition_they_need() {
     for (gate, pass) in [
-        ("ch q[0],q[1]", "DecomposeRotations"),
         ("rz(0.3) q[0]", "DecomposeRotations"),
         ("crz(pi/2) q[0],q[1]", "DecomposeRotations"),
         ("cp(pi/2) q[0],q[1]", "DecomposeRotations"),
         ("crx(pi/4) q[0],q[1]", "DecomposeRotations"),
-        ("cswap q[0],q[1],q[2]", "DecomposeToffoli"),
     ] {
         let input = Circuit::from_qasm(&format!("qreg q[3]; h q[0]; {gate};")).unwrap();
         assert!(needs_decomposition(&input.gates[1]), "{gate}");

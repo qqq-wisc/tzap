@@ -146,9 +146,7 @@ pub(crate) fn decomposition_pass(kind: GateKind) -> Option<&'static str> {
         | GateKind::Cp
         | GateKind::Crx
         | GateKind::Cry
-        | GateKind::Crz
-        | GateKind::Ch => Some("DecomposeRotations"),
-        GateKind::Cswap => Some("DecomposeToffoli"),
+        | GateKind::Crz => Some("DecomposeRotations"),
         _ => None,
     }
 }

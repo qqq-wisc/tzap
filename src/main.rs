@@ -411,34 +411,19 @@ fn toffolis(circuit: &Circuit) -> usize {
     count
 }
 
-/// Reject input PBC conversion cannot take before any work is done, naming
-/// the offending instruction: resets, gates repeating a qubit, and gates
-/// (CH, CSWAP, non-Clifford rotations) that no requested pass decomposes.
-/// Clifford gates and exact quarter-turn rotations convert directly.
+/// Diagnose resets, repeated operands and rotations that need synthesis
+/// before starting the optimizer.
 fn check_pbc_input(ui: &Ui, run: &Run, circuit: &Circuit) {
-    let requested = |pass| {
-        run.options
+    let decomposes_rz = run.options.decompose_rotations_enabled()
+        || run
+            .options
             .passes
             .as_ref()
-            .is_some_and(|p| p.contains(&pass))
-    };
-    let decomposes_rz = run.options.decompose_rotations_enabled()
-        || requested(tzap::optimize::PassName::DecomposeRz);
-    let decomposes_ccx =
-        run.options.decompose_ccx || requested(tzap::optimize::PassName::DecomposeToffoli);
+            .is_some_and(|p| p.contains(&tzap::optimize::PassName::DecomposeRz));
     for (index, gate) in circuit.gates().iter().enumerate() {
         let problem = match gate {
             Gate::reset(_) => "PBC has no resets",
-            Gate::cswap { .. } if !decomposes_ccx => {
-                "CSWAP needs --decompose-ccx (or DecomposeToffoli in --passes) before PBC conversion"
-            }
-            Gate::ch { .. } if !decomposes_rz => {
-                "CH needs --decompose-rotations (or DecomposeRotations in --passes) before PBC conversion"
-            }
-            _ if !matches!(gate, Gate::cswap { .. })
-                && !decomposes_rz
-                && tzap::pbc::needs_decomposition(gate) =>
-            {
+            _ if !decomposes_rz && tzap::pbc::needs_decomposition(gate) => {
                 "Rotations at non-Clifford angles need --decompose-rotations (or DecomposeRotations in --passes) before PBC conversion"
             }
             _ => {

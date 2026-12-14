@@ -328,10 +328,10 @@ CCX/CCZ, CZ, or Rz decomposition.
 | `level` | `Level::O3` | `O1` (cancel + phase-fold), `O2` (adds SuperOpt, 2 rounds), `O3` (same, to a fixpoint), `Osuper` (`O3` with the bigger SuperOpt bounds) |
 | `passes` | `None` | An explicit `Vec<PassName>` pipeline, replacing `level`'s |
 | `fixpoint` | `false` | Repeat until the gate count stops falling. Only consulted for pipelines that aren't already fixpoint loops (`passes`, or `O1`) |
-| `decompose_rotations` | `false` | Decompose P, Rz/Rx/Ry, CP, and CRz/CRx/CRy into Clifford+T; lower CH exactly |
+| `decompose_rotations` | `false` | Decompose P, Rz/Rx/Ry, CP, and CRz/CRx/CRy into Clifford+T |
 | `decompose_rz` | `false` | Compatibility alias for `decompose_rotations` |
 | `decompose_cz` | `false` | Decompose CZ into H+CX+H before optimizing |
-| `decompose_ccx` | `false` | Decompose CCX, CCZ, and CSWAP into Clifford+T |
+| `decompose_ccx` | `false` | Decompose CCX and CCZ into Clifford+T |
 | `rz_epsilon` | `1e-10` | Per-input-gate certified spectral epsilon for rotation decomposition |
 | `parallel` | `false` | Optimize gate-contiguous chunks concurrently, then concatenate |
 | `superopt` | all `None` | Per-run overrides for the SuperOpt window/MURM bounds |
@@ -379,10 +379,11 @@ remains separate. Exact folds add no arithmetic rounding.
 returns the original circuit. Exact quarter turns lower without approximation.
 
 Y, SX, SWAP, CY, CH, and CSWAP have exact input matrices for SuperOpt; its
-synthesis basis remains unchanged. `to_pbc` lowers Y, SX, CY, SWAP, quarter-turn
-single-qubit rotations, and Clifford-angle controlled rotations exactly; for CH,
-CSWAP, and other rotations, `tzap::pbc::needs_decomposition` is true and the
-`UnsupportedGate` error names the pass to run first.
+synthesis basis remains unchanged. The decomposition passes leave CH and CSWAP
+native. `to_pbc` lowers Y, SX, CY, SWAP, CH, CSWAP, quarter-turn single-qubit
+rotations, and Clifford-angle controlled rotations exactly. For other rotations,
+`tzap::pbc::needs_decomposition` is true and the `UnsupportedGate` error names
+the pass to run first.
 
 The post-decomposition MURM basis excludes every gate family requested for
 decomposition, including gates named in an explicit `superopt_gates` basis.
@@ -440,9 +441,9 @@ A custom pass only needs to supply `name` and `run`.
 
 | Pass | Import | Description |
 |------|--------|-------------|
-| `DecomposeToffoli` | `tzap::decompose` | Breaks CCX, CCZ, and CSWAP gates into Clifford+T |
+| `DecomposeToffoli` | `tzap::decompose` | Breaks CCX and CCZ gates into Clifford+T |
 | `DecomposeCz` | `tzap::decompose` | Explicitly lowers CZ gates to H+CX+H |
-| `DecomposeRotations` | `tzap::decompose` | Decomposes phase gates and ordinary/controlled rotations into Clifford+T; lowers CH exactly |
+| `DecomposeRotations` | `tzap::decompose` | Decomposes phase gates and ordinary/controlled rotations into Clifford+T |
 | `CancelGates` | `tzap::cancel` | Removes adjacent self-inverse gate pairs (HH, XX, etc.) |
 | `SuperOpt` | `tzap::super_opt` | Replaces small windows using its shared MURM |
 | `PhaseFoldRand` | `tzap::phase_fold_rand` | Merges T/Rz gates across the circuit via randomized parity tracking |
