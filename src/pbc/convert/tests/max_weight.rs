@@ -197,3 +197,19 @@ fn fuzz_max_weight() {
          per bound {flushed:?}, starting seed {seed:#x}"
     );
 }
+
+#[test]
+fn sparse_supports_cancel_across_word_boundaries() {
+    let mut support = Supports::identity(16_000);
+    assert!(support.rows.iter().all(|r| r.len() == 1 && !r.spilled()));
+    let gate = Gate::cnot {
+        control: 63,
+        target: 15_999,
+    };
+    support.apply(&gate);
+    assert_eq!(support.weight(&[2 * 63]), 2);
+    assert_eq!(support.weight(&[2 * 63, 2 * 15_999]), 1);
+    assert_eq!(support.weight(&[2 * 63, 2 * 15_999, 2 * 64]), 2);
+    support.apply(&gate);
+    assert_eq!(support.rows, Supports::identity(16_000).rows);
+}

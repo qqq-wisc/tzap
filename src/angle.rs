@@ -116,11 +116,13 @@ impl FiniteF64 {
         if !value.is_finite() {
             Err(AngleError::NonFinite)
         } else {
-            Ok(Self(if value.to_bits() & 0x7fff_ffff_ffff_ffff == 0 {
-                0.0
-            } else {
-                value
-            }))
+            Ok(Self(
+                if crate::symbolic_angle::binary64_is_zero(value.to_bits()) {
+                    0.0
+                } else {
+                    value
+                },
+            ))
         }
     }
     pub fn get(self) -> f64 {
@@ -292,7 +294,13 @@ impl Angle {
         sign: i8,
         rhs: &Self,
     ) -> Result<Self, AngleError> {
-        let result = ctx.merge_phases(self, sign, rhs);
+        let result = ctx.merge_phases(self, sign, rhs).and_then(|merged| {
+            if crate::qasm::fold_is_exportable(&merged) {
+                Ok(merged)
+            } else {
+                Err(AngleError::Limit(crate::symbolic_angle::Resource::Source))
+            }
+        });
         if let Err(error) = result {
             crate::angle_stats::failure(error);
         }
@@ -381,7 +389,7 @@ pub(crate) fn real_token(value: f64) -> String {
 /// named phase gates (`rz(π)` becomes `z`, a factor of `-i` apart). Apply it to
 /// a whole circuit, never to a subcircuit that is later controlled.
 pub fn lower_exact_rotations(circuit: &Circuit) -> Circuit {
-    let mut out = Circuit::with_cbits(circuit.num_qubits, circuit.num_cbits);
+    let mut out = circuit.empty_like();
     for g in &circuit.gates {
         match g {
             Gate::rz(a, q) if a.projective_quarters().is_some() => a.emit(&mut out, *q),

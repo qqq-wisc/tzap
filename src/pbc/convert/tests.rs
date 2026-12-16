@@ -96,8 +96,7 @@ fn litinski_four_wire_rotation_commutation_example() {
     // measurements establishes equality after those measurements as well.
     assert_equivalent(&original, &pictured);
 
-    let mut measured = original;
-    measured.num_cbits = 4;
+    let mut measured = Circuit::from_gates(4, 4, original.into_gates()).unwrap();
     for q in 0..4 {
         measured.gates.push(Gate::measure { qubit: q, cbit: q });
     }
@@ -108,8 +107,8 @@ fn litinski_four_wire_rotation_commutation_example() {
     // channels, one readout at a time to bound dense Choi storage.
     use crate::semantics::channel::{ChannelLimits, circuit_channel, pbc_channel};
     for q in 0..4 {
-        let mut partial = input(4, measured.gates[..measured.gates.len() - 4].to_vec());
-        partial.num_cbits = 1;
+        let mut partial =
+            Circuit::from_gates(4, 1, measured.gates[..measured.gates.len() - 4].to_vec()).unwrap();
         partial.gates.push(Gate::measure { qubit: q, cbit: 0 });
         let actual = to_pbc(&partial, None).unwrap();
         let limits = ChannelLimits::default();
@@ -120,11 +119,8 @@ fn litinski_four_wire_rotation_commutation_example() {
 }
 
 fn input(n: usize, gates: Vec<Gate>) -> Circuit {
-    Circuit {
-        num_qubits: n,
-        num_cbits: 0,
-        gates,
-    }
+    // Invalid-input tests also exercise the converter on repeated operands.
+    Circuit::new(n).replacing_gates(gates)
 }
 
 fn check(input: &Circuit) -> PbcCircuit {
@@ -135,9 +131,9 @@ fn check(input: &Circuit) -> PbcCircuit {
 }
 
 fn assert_linear_size(input: &Circuit, output: &PbcCircuit) {
-    assert!(output.pauli_nodes().len() <= 1 + 2 * input.num_qubits + 4 * input.gates.len());
+    assert!(output.pauli_nodes().len() <= 1 + 2 * input.num_qubits() + 4 * input.gates.len());
     assert!(output.operations().len() <= 7 * input.gates.len());
-    assert_eq!(output.output_frame().len(), input.num_qubits);
+    assert_eq!(output.output_frame().len(), input.num_qubits());
 }
 
 #[test]
@@ -360,8 +356,10 @@ fn four_qubit_nonadjacent_gates_and_idle_wire() {
 
 #[test]
 fn repeated_conversion_is_deterministic_and_preserves_input_metadata() {
-    let mut c = input(
+    // Classical register size is metadata, not an allocation in the converter.
+    let c = Circuit::from_gates(
         2,
+        usize::MAX,
         vec![
             Gate::h(0),
             Gate::s(1),
@@ -371,9 +369,8 @@ fn repeated_conversion_is_deterministic_and_preserves_input_metadata() {
             },
             Gate::t(1),
         ],
-    );
-    // Classical register size is metadata, not an allocation in the converter.
-    c.num_cbits = usize::MAX;
+    )
+    .unwrap();
     let before = c.clone();
     let a = ToPbc::default().run(&c).unwrap();
     ToPbc::default().run(&input(3, vec![Gate::h(2)])).unwrap();
@@ -381,8 +378,8 @@ fn repeated_conversion_is_deterministic_and_preserves_input_metadata() {
     assert_eq!(a.to_ascii().unwrap(), b.to_ascii().unwrap());
     assert_eq!(a.num_cbits(), usize::MAX);
     assert_eq!(c.gates, before.gates);
-    assert_eq!(c.num_qubits, before.num_qubits);
-    assert_eq!(c.num_cbits, before.num_cbits);
+    assert_eq!(c.num_qubits(), before.num_qubits());
+    assert_eq!(c.num_cbits(), before.num_cbits());
     assert_equivalent(&c, &a);
     assert_equivalent(&c, &b);
 }
@@ -427,10 +424,10 @@ fn emitted_axes_are_snapshots_not_mutable_frame_entries() {
 
 #[test]
 fn terminal_measurements_preserve_frame_and_immutable_outcomes() {
-    let c = Circuit {
-        num_qubits: 2,
-        num_cbits: 1,
-        gates: vec![
+    let c = Circuit::from_gates(
+        2,
+        1,
+        vec![
             Gate::h(0),
             Gate::cnot {
                 control: 0,
@@ -439,7 +436,8 @@ fn terminal_measurements_preserve_frame_and_immutable_outcomes() {
             Gate::measure { qubit: 1, cbit: 0 },
             Gate::measure { qubit: 1, cbit: 0 },
         ],
-    };
+    )
+    .unwrap();
     let output = to_pbc(&c, None).unwrap();
     assert_eq!(output.measurement_count(), 2);
     assert_eq!(output.operations().len(), 2);
@@ -467,7 +465,7 @@ fn terminal_measurements_preserve_frame_and_immutable_outcomes() {
 
 #[test]
 fn reject_resets_and_any_gate_after_measurement() {
-    let mut c = input(1, vec![Gate::h(0), Gate::reset(0)]);
+    let mut c = Circuit::from_gates(1, 1, vec![Gate::h(0), Gate::reset(0)]).unwrap();
     assert_eq!(
         to_pbc(&c, None).unwrap_err(),
         PbcError::InvalidInput {
@@ -475,7 +473,6 @@ fn reject_resets_and_any_gate_after_measurement() {
             cause: Box::new(PbcError::UnsupportedGate(GateKind::Reset))
         }
     );
-    c.num_cbits = 1;
     for gates in [
         vec![Gate::reset(0)],
         vec![Gate::measure { qubit: 0, cbit: 0 }, Gate::reset(0)],
@@ -529,8 +526,7 @@ fn mid_circuit_measurements_match_exact_channels() {
     for prefix in &prefixes {
         for q in 0..2 {
             for suffix in &suffixes {
-                let mut c = input(2, prefix.clone());
-                c.num_cbits = 2;
+                let mut c = Circuit::from_gates(2, 2, prefix.clone()).unwrap();
                 c.gates.push(Gate::measure { qubit: q, cbit: 0 });
                 // H then T on the measured wire gives a rotation that does not
                 // commute with the measurement, so its position matters.

@@ -882,10 +882,7 @@ fn ccz_definitions_are_honoured_rather_than_rejected() {
         target: c,
     };
     // Qiskit's export, and any ordering of the symmetric H-CCX-H body, is CCZ.
-    for body in [
-        "h q2; ccx q0,q1,q2; h q2;",
-        "h q0; ccx q2,q1,q0; h q0;",
-    ] {
+    for body in ["h q2; ccx q0,q1,q2; h q2;", "h q0; ccx q2,q1,q0; h q0;"] {
         let source = format!(
             "include \"qelib1.inc\"; gate ccz q0,q1,q2 {{ {body} }} qreg q[3]; ccz q[0],q[1],q[2];"
         );
@@ -926,7 +923,10 @@ fn ccz_definitions_are_honoured_rather_than_rejected() {
     );
     // Names that qelib1.inc declares still cannot be redefined, nor can a
     // definition be repeated.
-    fails("gate ccx a,b,c { h a; } qreg q[3];", "conflicting gate name 'ccx'");
+    fails(
+        "gate ccx a,b,c { h a; } qreg q[3];",
+        "conflicting gate name 'ccx'",
+    );
     fails(
         "gate ccz a,b,c { h c; ccx a,b,c; h c; } gate ccz a,b,c { x a; } qreg q[3];",
         "conflicting gate name 'ccz'",
@@ -937,4 +937,48 @@ fn ccz_definitions_are_honoured_rather_than_rejected() {
 fn exact_large_angles_round_trip_through_qasm() {
     let circuit = parse("qreg q[1]; rz((2^30000)^2) q[0];").unwrap();
     assert_eq!(parse(&serialize(&circuit)).unwrap().gates, circuit.gates);
+}
+
+#[test]
+fn reset_and_measure_share_the_expansion_budget_with_gate_calls() {
+    for limit in [
+        ParseLimits {
+            expanded_gates: 5,
+            ..Default::default()
+        },
+        ParseLimits {
+            expansion_work: 5,
+            ..Default::default()
+        },
+    ] {
+        for body in [
+            "reset q; reset q;",
+            "h q; measure q -> c;",
+            "measure q -> c; reset q;",
+        ] {
+            let src = format!("qreg q[3]; creg c[3]; {body}");
+            assert!(
+                parse_with_limits(&src, limit)
+                    .unwrap_err()
+                    .contains("limit"),
+                "{body}"
+            );
+        }
+        let src = "qreg q[3]; creg c[3]; reset q; measure q[0] -> c[0]; reset q[1]; reset q[2];";
+        assert_eq!(parse_with_limits(src, limit).unwrap().gates().len(), 6);
+    }
+}
+
+#[test]
+fn nesting_limit_agrees_with_and_without_formals() {
+    for body in ["rz(((1))) q[0];", "gate f(a) r { rz(((a))) r; } f(1) q[0];"] {
+        let src = format!("qreg q[1]; {body}");
+        for depth in [2, 3] {
+            let opts = ParseLimits {
+                expression_depth: depth,
+                ..Default::default()
+            };
+            assert_eq!(parse_with_limits(&src, opts).is_ok(), depth == 3, "{body}");
+        }
+    }
 }

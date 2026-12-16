@@ -1,6 +1,9 @@
 //! OpenQASM syntax, binding and source emission for tzap-lean.
 //! One synchronous request per static region. Only Lean chooses rewrites.
 //! QASM identifiers and source text never enter the line protocol.
+#[path = "../src/output_file.rs"]
+mod output_file;
+
 use std::{
     collections::HashMap,
     env, fs,
@@ -16,7 +19,7 @@ use tzap::{
 
 fn send(c: &Circuit, out: &mut impl Write) -> io::Result<()> {
     let mut atoms = HashMap::new();
-    writeln!(out, "region {} {}", c.num_qubits, c.num_cbits)?;
+    writeln!(out, "region {} {}", c.num_qubits(), c.num_cbits())?;
     for (i, g) in c.gates().iter().enumerate() {
         use Gate::*;
         let name = g.kind().name();
@@ -166,6 +169,17 @@ fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
     let input = PathBuf::from(args.next().ok_or("missing input")?);
     let inline = args.next().as_deref() == Some("inline");
+    // The frontend owns both the include identities and the checked writer.
+    let output = args.next().filter(|name| !name.is_empty());
+    if let Some(name) = &output {
+        let path = std::path::Path::new(name);
+        if name == "-"
+            || output_file::aliases_stream(path, same_file::Handle::stdout())
+            || output_file::aliases_stream(path, same_file::Handle::stderr())
+        {
+            return Err("output path conflicts with the frontend protocol or diagnostics".into());
+        }
+    }
     let mut dirs = vec![input.parent().unwrap().to_owned()];
     dirs.extend(args.map(PathBuf::from));
     let source = fs::read_to_string(&input).map_err(|e| format!("{}: {e}", input.display()))?;
@@ -175,7 +189,21 @@ fn run() -> Result<(), String> {
     } else {
         Version::Two
     };
-    let resolved = v.resolve_includes(&source, &dirs)?;
+    let mut conflict = None;
+    let resolved = v.resolve_includes_with(&source, &dirs, |path| {
+        if output
+            .as_deref()
+            .is_some_and(|name| output_file::conflicts_with_library(name, path))
+        {
+            conflict = Some(path.to_owned());
+        }
+    })?;
+    if let Some(path) = conflict {
+        return Err(format!(
+            "output would overwrite included file '{}'",
+            path.display()
+        ));
+    }
     let program = v.parse(&resolved, inline)?;
     for warning in program.warnings() {
         eprintln!("warning: {warning}");
@@ -185,7 +213,7 @@ fn run() -> Result<(), String> {
     let result = program.rewrite_regions(|c| {
         send(c, &mut out).map_err(|e| e.to_string())?;
         let mut ctx = AngleContext::default();
-        let mut result = Circuit::with_cbits(c.num_qubits, c.num_cbits);
+        let mut result = c.empty_like();
         loop {
             let row = lines
                 .next()
@@ -204,6 +232,13 @@ fn run() -> Result<(), String> {
     })?;
     // Verify syntax in the original dialect before sending any output text.
     v.parse(&result.qasm, inline)?;
+    let response = if let Some(name) = output {
+        output_file::write(&name, &result.qasm)
+            .map_err(|e| format!("error writing {name}: {e}"))?;
+        ""
+    } else {
+        result.qasm.as_str()
+    };
     let r = result.report;
     for m in [r.input, r.output] {
         writeln!(
@@ -213,7 +248,7 @@ fn run() -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
-    write!(out, "done\n{}", result.qasm).map_err(|e| e.to_string())?;
+    write!(out, "done\n{response}").map_err(|e| e.to_string())?;
     out.flush().map_err(|e| e.to_string())
 }
 

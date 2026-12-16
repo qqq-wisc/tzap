@@ -85,7 +85,7 @@ fn documented_measurement_examples_match_cli_output() {
 #[test]
 fn multiple_registers_are_numbered_in_declaration_order() {
     let source = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg a[1];\nqreg b[2];\n\
-                  creg x[1];\ncreg y[2];\nh b[1];\nmeasure b[1] -> y[1];\nmeasure a[0] -> x[0];\n";
+                  creg first[1];\ncreg second[2];\nh b[1];\nmeasure b[1] -> second[1];\nmeasure a[0] -> first[0];\n";
     assert_eq!(
         convert(source),
         "pbc 0.1\nqubits 3\nregisters 3\nm 1 X2 -> c2\nm 1 Z0 -> c0\nf X2 1 Z2\nf Z2 1 X2\n"
@@ -594,10 +594,42 @@ fn pbc_input_is_checked_before_optimization() {
         .run()
         .failed("--fixpoint without gate passes");
     assert!(fixpoint.stderr.contains("use -O3"), "{}", fixpoint.stderr);
+    for passes in ["ToPbc", "ToPbc,PbcOpt"] {
+        let run = Tzap::new(&["-", "--passes", passes, "--fixpoint"])
+            .stdin(&qasm(1, "t q[0];"))
+            .run()
+            .failed("no gate passes to repeat");
+        assert!(run.stderr.contains("--fixpoint"), "{}", run.stderr);
+    }
     Tzap::new(&["-", "--to-pbc", "--passes", "CancelGates", "--fixpoint"])
         .stdin(&qasm(1, "t q[0];"))
         .run()
         .ok("--fixpoint with --passes");
+}
+
+#[test]
+fn pbc_reports_parallelism_only_for_chunked_passes() {
+    let source = qasm(2, "cz q[0],q[1];");
+    for (extra, parallel) in [
+        (&[][..], false),
+        (&["--to-clifford-t"][..], false),
+        (&["--decompose-cz"][..], true),
+    ] {
+        let mut args = vec!["-", "--to-pbc", "--parallel", "--json"];
+        args.extend_from_slice(extra);
+        let run = Tzap::new(&args).stdin(&source).run().ok("PBC parallel");
+        assert_eq!(
+            support::Json::parse(&run.stdout)
+                .at("options/parallel")
+                .as_bool(),
+            parallel
+        );
+        assert_eq!(
+            run.stderr
+                .contains("--parallel/--no-parallel has no effect"),
+            !parallel
+        );
+    }
 }
 
 /// The report: one line when the optimizer changes nothing, notices that

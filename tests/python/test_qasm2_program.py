@@ -207,3 +207,57 @@ def test_large_exact_fraction_is_finite_in_binary64_readers(boundary):
     src = HEADER + f"{boundary} rz(1+1.0e-309) q; h q; h q;"
     out = _run(src)
     assert _operator(src).equiv(_operator(out))
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "gate foo a { U(pi,0,pi) a; } qreg x[1]; barrier x; foo x[0];",
+        "qreg data[1]; creg x[1]; U(pi,0,pi) data[0]; measure data[0] -> x[0];",
+    ],
+)
+def test_conversion_cannot_import_a_gate_with_a_register_name(body):
+    import tzap
+
+    src = "OPENQASM 2.0; " + body
+    qasm2.loads(src, strict=True)
+    _run(src)
+    with pytest.raises(
+        tzap.OptimizationError, match=r"register 'x' conflicts with qelib1\.inc"
+    ):
+        tzap.optimize_qasm(src, to_clifford_t=True)
+
+
+def test_keep_ccx_counts_guarded_ccz_as_written():
+    import tzap
+
+    src = (
+        HEADER + "gate ccz a,b,d { h d; ccx a,b,d; h d; } if(c==1) ccz q[0],q[1],q[2];"
+    )
+    result = tzap.optimize_qasm(src, level="O1", to_clifford_t=True, keep_ccx=True)
+    qasm2.loads(result.qasm, strict=True)
+    taken = qasm2.loads(_branch(result.qasm, 1), strict=True)
+    assert taken.count_ops() == {"h": 2, "ccx": 1}
+    assert taken.size() == result.report.output.gates == 3
+    assert taken.depth() == result.report.output.depth == 3
+    assert _operator(_branch(src, 1)).equiv(Operator(taken))
+
+
+def test_guarded_u_repeated_optimization_preserves_both_paths_and_counts():
+    import tzap
+
+    src = (
+        "OPENQASM 2.0; gate phase0(a) r { U(0,0,a) r; } qreg q[1]; creg c[1]; "
+        "if(c==0) phase0(pi/4) q[0]; if(c==0) U(0,0,pi/4) q[0];"
+    )
+    first = tzap.optimize_qasm(src, level="O1")
+    assert first.report.input.gates == 2
+    assert first.report.output.gates == first.report.output.depth == 1
+    assert first.qasm.endswith("if(c==0) U(0,0,pi/2) q[0];")
+    second = tzap.optimize_qasm(first.qasm, level="O1")
+    assert second.qasm == first.qasm
+    assert second.report.input.gates == second.report.output.gates == 1
+    for value in (0, 1):
+        assert _operator(_branch(src, value)).equiv(
+            _operator(_branch(second.qasm, value))
+        )

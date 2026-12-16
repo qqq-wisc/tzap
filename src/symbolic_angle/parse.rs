@@ -5,12 +5,21 @@ struct Parser<'a, 'c> {
     source: &'a str,
     pos: usize,
     depth: usize,
+    nesting: usize,
     ctx: &'c mut AngleContext,
     budget: Budget,
 }
 
 impl AngleContext {
     pub fn parse(&mut self, source: &str) -> Result<Angle, Error> {
+        self.parse_with_nesting(source, usize::MAX)
+    }
+
+    pub(crate) fn parse_with_nesting(
+        &mut self,
+        source: &str,
+        nesting: usize,
+    ) -> Result<Angle, Error> {
         let limits = self.limits();
         if source.len() > limits.max_source_bytes {
             return Err(Error::Limit(Resource::Source));
@@ -21,6 +30,7 @@ impl AngleContext {
             source,
             pos: 0,
             depth: 0,
+            nesting: nesting.min(limits.max_depth.saturating_mul(4)),
             ctx: self,
             budget,
         };
@@ -64,7 +74,7 @@ impl Parser<'_, '_> {
         // bound accepts every printed scalar. The value's own depth is still
         // checked against `max_depth`.
         self.depth += 1;
-        if self.depth > self.budget.limits.max_depth.saturating_mul(4) {
+        if self.depth > self.nesting {
             return Err(Error::Limit(Resource::Depth));
         }
         self.budget.charge(1)?;

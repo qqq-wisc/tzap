@@ -549,3 +549,72 @@ def test_qiskit_exported_ccz_definition_is_accepted():
     output = optimize_qasm(source, level="O1").qasm
 
     assert Operator(qasm2.loads(output)).equiv(Operator(circuit))
+
+
+def test_custom_gate_phase_does_not_change_outer_attribute():
+    child = QuantumCircuit(1, global_phase=0.375)
+    child.x(0)
+    parent = QuantumCircuit(1, global_phase=0.125)
+    parent.append(child.to_gate(), [0])
+    output = optimize(parent, level="O1")
+    assert output.global_phase == parent.global_phase == 0.125
+    assert Operator(output).equiv(Operator(parent))
+
+
+def test_optimized_circuit_retains_transpiled_logical_order():
+    circuit = QuantumCircuit(2)
+    circuit.x(0)
+    mapped = qiskit.transpile(circuit, initial_layout=[1, 0], optimization_level=0)
+    optimized = optimize(mapped, level="O1")
+    assert optimized.layout is not None
+    assert Operator.from_circuit(optimized).equiv(Operator.from_circuit(mapped))
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_product_formula_is_not_an_exact_gate_definition(nested):
+    from qiskit.circuit.library import PauliEvolutionGate
+    from qiskit.quantum_info import SparsePauliOp
+
+    circuit = QuantumCircuit(1)
+    circuit.append(PauliEvolutionGate(SparsePauliOp(["X", "Z"]), time=1), [0])
+    if nested:
+        outer = QuantumCircuit(1)
+        outer.append(circuit.to_gate(), [0])
+        circuit = outer
+    with pytest.raises(TranspilerError, match="PauliEvolutionGate"):
+        optimize(circuit, level="O1")
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("kind", ["UnitaryGate", "HamiltonianGate"])
+def test_numerically_generated_definitions_require_explicit_synthesis(kind, nested):
+    import numpy as np
+    from qiskit.circuit.library import HamiltonianGate, UnitaryGate
+
+    angle = 1e-12
+    gate = (
+        UnitaryGate(np.diag([1, 1, 1, np.exp(1j * angle)]))
+        if kind == "UnitaryGate"
+        else HamiltonianGate(np.diag([0, 0, 0, 1]), -angle)
+    )
+    circuit = QuantumCircuit(2)
+    circuit.append(gate, [0, 1])
+    if nested:
+        outer = QuantumCircuit(2)
+        outer.append(circuit.to_gate(), [0, 1])
+        circuit = outer
+    with pytest.raises(TranspilerError, match=kind):
+        optimize(circuit, level="O1")
+
+
+@pytest.mark.parametrize("name", ["rz", "rx", "ry", "p", "cp", "crx", "cry", "crz"])
+def test_constant_parameter_expression_still_needs_binding(name):
+    x = Parameter("x")
+    circuit = QuantumCircuit(2)
+    wires = [0, 1] if name.startswith("c") else [0]
+    getattr(circuit, name)(x - x + 1, *wires)
+    assert x in circuit.parameters
+    with pytest.raises(TranspilerError, match="bound real numbers"):
+        optimize(circuit, level="O1")
+    bound = circuit.assign_parameters({x: 0.7})
+    assert Operator(optimize(bound, level="O1")).equiv(Operator(bound))

@@ -49,7 +49,7 @@ fn scalar(a: &Angle, scale: &R, out: &mut Phase) {
 }
 pub(super) fn signatures(c: &Circuit) -> Vec<(usize, Phase)> {
     let mut result = Vec::new();
-    for input in 0..1usize << c.num_qubits {
+    for input in 0..1usize << c.num_qubits() {
         let mut bits = input;
         let mut phase = Phase::new();
         for g in &c.gates {

@@ -15,7 +15,10 @@ pub(super) enum Value {
     Symbolic(Angle, Option<u32>),
     // An angle of unknown precision in a gate definition. Keep the
     // unreduced expression for operations that respect a full turn.
-    Formal(Angle),
+    // Keep the source-order value across nested gate calls. A discrepancy
+    // below the binding threshold can grow when the body scales the angle.
+    // Fixed-width angle arguments are exact ticks and need no float model.
+    Formal(Angle, Option<f64>),
     Int(i64, Option<IntType>),
     // Retain the source-order binary64 value separately from the exact
     // expression. Reconstructing it after simplification loses cancellation.
@@ -126,7 +129,7 @@ impl Value {
     pub fn angle(&self) -> Option<Angle> {
         match self {
             Self::Int(i, _) => Angle::rational(*i, 1).ok(),
-            Self::Real(a, ..) | Self::Symbolic(a, _) | Self::Formal(a) => Some(a.clone()),
+            Self::Real(a, ..) | Self::Symbolic(a, _) | Self::Formal(a, _) => Some(a.clone()),
             Self::Fixed { bits, ticks } => AngleContext::default()
                 .big_pi_fraction((*ticks).into(), (1u64 << (bits - 1)).into())
                 .ok(),
@@ -134,10 +137,10 @@ impl Value {
     }
 
     pub(super) fn into_parameter(self) -> Option<Self> {
-        match self {
-            Self::Symbolic(..) | Self::Formal(_) => Some(self),
-            _ => Some(Self::Formal(self.gate_angle()?)),
+        if matches!(self, Self::Symbolic(..)) {
+            return Some(self);
         }
+        Some(Self::Formal(self.gate_angle()?, self.binary64()))
     }
 
     // Angle parameters wrap after each operation. Integer scaling and
@@ -146,7 +149,12 @@ impl Value {
     // from its representative in [0, 2*pi).
     pub fn phase_sensitive_angle(&self) -> Option<Angle> {
         let a = self.gate_angle()?;
-        if matches!(self, Self::Formal(_)) {
+        if let Self::Formal(_, rounded) = self {
+            // A tiny discrepancy can put the operands on opposite sides
+            // of a wrap, which division and controls can distinguish.
+            if rounded.is_some_and(|x| !(0.0..TAU).contains(&x)) {
+                return None;
+            }
             let in_range = if let Some(p) = a.pi_coefficient() {
                 let p = p.to_big_rational();
                 !p.is_negative() && p.numer() < &(p.denom() * 2)
@@ -166,7 +174,8 @@ impl Value {
         match self {
             Self::Real(_, _, x) => Some(*x),
             Self::Int(i, _) => Some(*i as f64),
-            Self::Fixed { .. } | Self::Symbolic(..) | Self::Formal(_) => None,
+            Self::Formal(_, x) => *x,
+            Self::Fixed { .. } | Self::Symbolic(..) => None,
         }
     }
 
@@ -177,7 +186,7 @@ impl Value {
         let a = self.angle()?;
         if matches!(
             self,
-            Self::Fixed { .. } | Self::Symbolic(..) | Self::Formal(_)
+            Self::Fixed { .. } | Self::Symbolic(..) | Self::Formal(_, None)
         ) {
             return Some(a);
         }
@@ -197,6 +206,7 @@ impl Value {
     fn precision(&self) -> Precision {
         match self {
             Self::Real(_, p, _) => *p,
+            Self::Formal(_, Some(_)) => Precision::NeedsRounding,
             Self::Int(n, _) if (*n as f64) as i128 != i128::from(*n) => Precision::NeedsRounding,
             _ => Precision::Exact,
         }
@@ -204,7 +214,7 @@ impl Value {
 
     fn negate(self) -> Option<Self> {
         match self {
-            Self::Formal(a) => Some(Self::Formal(a.checked_neg().ok()?)),
+            Self::Formal(a, x) => Some(Self::Formal(a.checked_neg().ok()?, x.map(|x| -x))),
             Self::Symbolic(a, width) => Some(Self::Symbolic(a.checked_neg().ok()?, width)),
             Self::Fixed { bits, ticks } => Some(Self::fixed(bits, ticks.wrapping_neg())),
             Self::Int(n, ty) => Self::checked(n.checked_neg()?, ty),
@@ -225,24 +235,40 @@ impl Value {
 
     fn binary(self, op: &str, b: Self) -> Option<Self> {
         match (&self, &b) {
-            (Self::Formal(_), _) | (_, Self::Formal(_)) => {
+            (Self::Formal(..), _) | (_, Self::Formal(..)) => {
                 let mut ctx = AngleContext::default();
-                let result = match (&self, op, &b) {
-                    (Self::Formal(x), "+", Self::Formal(y)) => ctx.add(x, y),
-                    (Self::Formal(x), "-", Self::Formal(y)) => ctx.sub(x, y),
-                    (Self::Formal(x), "*", Self::Int(n, _))
-                    | (Self::Int(n, _), "*", Self::Formal(x))
+                let (result, rounded) = match (&self, op, &b) {
+                    (Self::Formal(x, u), "+" | "-", Self::Formal(y, v)) => {
+                        let add = op == "+";
+                        let rounded = match (u, v) {
+                            (Some(u), Some(v)) => Some(if add { u + v } else { u - v }),
+                            (None, None) => None,
+                            // Mixed fixed and floating bindings have no common
+                            // precision model. Leave this call in the source.
+                            _ => return None,
+                        };
+                        (if add { ctx.add(x, y) } else { ctx.sub(x, y) }, rounded)
+                    }
+                    (Self::Formal(x, u), "*", Self::Int(n, _))
+                    | (Self::Int(n, _), "*", Self::Formal(x, u))
                         if *n >= 0 =>
                     {
-                        ctx.mul(x, &Angle::rational(*n, 1).ok()?)
+                        (
+                            ctx.mul(x, &Angle::rational(*n, 1).ok()?),
+                            u.map(|v| v * *n as f64),
+                        )
                     }
-                    (Self::Formal(_), "/", Self::Int(n, _)) if *n > 0 => {
-                        ctx.div(&self.phase_sensitive_angle()?, &b.angle()?)
-                    }
+                    (Self::Formal(_, u), "/", Self::Int(n, _)) if *n > 0 => (
+                        ctx.div(&self.phase_sensitive_angle()?, &b.angle()?),
+                        u.map(|v| v / *n as f64),
+                    ),
                     // Angle / angle returns an unsigned integer, not a real ratio.
                     _ => return None,
                 };
-                return Some(Self::Formal(result.ok()?));
+                if rounded.is_some_and(|v| !v.is_finite()) {
+                    return None;
+                }
+                return Some(Self::Formal(result.ok()?, rounded));
             }
             (Self::Symbolic(..), _) | (_, Self::Symbolic(..)) => {
                 // Avoid reassociation of floats and implicit width conversions.
@@ -389,11 +415,11 @@ impl<'a> Constants<'a> {
         values
     }
 
-    pub fn angle_widths(&self) -> HashMap<String, u32> {
+    pub fn angle_widths(&self) -> HashMap<String, Option<u32>> {
         self.0
             .iter()
             .filter_map(|(&name, value)| match value {
-                Value::Symbolic(_, Some(w)) => Some((name.to_owned(), *w)),
+                Value::Symbolic(_, w) => Some((name.to_owned(), *w)),
                 _ => None,
             })
             .collect()

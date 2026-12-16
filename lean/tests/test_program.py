@@ -436,3 +436,65 @@ def test_symbolic_fold_through_cnot_and_readout(tmp_path):
         assert compact(optimize(tmp_path, source, *args)) == compact(
             prefix + middle + feedback
         )
+
+
+def test_output_protection(tmp_path):
+    lib = tmp_path / "g.inc"
+    lib.write_text("gate f a { x a; }")
+    src = tmp_path / "src.qasm"
+    original = Q2 + 'include "g.inc"; qreg q[1]; f q;'
+    src.write_text(original)
+    for args in [
+        ["-o", "out", "src.qasm"],
+        ["-o", "out", "-o", "src.qasm"],
+        ["-o", "--decompose-cz"],
+        ["--passes", "CancelGates,", "Typo"],
+        ["--passes", "CancelGates,,"],
+        ["--superopt-gates", "cz", "--superopt-gates", "base"],
+        ["-o", "g.inc"],
+    ]:
+        result = subprocess.run(
+            [EXE, src, *args], cwd=tmp_path, capture_output=True, check=False
+        )
+        assert result.returncode != 0, args
+        assert src.read_text() == original
+        assert lib.read_text() == "gate f a { x a; }"
+        assert set(tmp_path.iterdir()) == {src, lib}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires a file size resource limit")
+def test_failed_in_place_write_preserves_input(tmp_path):
+    import resource
+    import signal
+
+    def cap_file_size():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (128, 128))
+
+    source = Q2 + "qreg q[3]; ccx q[0],q[1],q[2];"
+    assert len(optimize(tmp_path, source, "-O1", "--decompose-ccx")) > 128
+    src = tmp_path / "input.qasm"
+    result = subprocess.run(
+        [EXE, src, "-o", src, "-O1", "--decompose-ccx"],
+        capture_output=True,
+        check=False,
+        preexec_fn=cap_file_size,
+    )
+    assert result.returncode != 0
+    assert src.read_text() == source
+
+
+@pytest.mark.parametrize("extra", [[], ["--fixpoint"]])
+def test_superopt_respects_earlier_decompositions(tmp_path, extra):
+    source = Q2 + "qreg q[2]; cz q[0],q[1];"
+    out = optimize(
+        tmp_path,
+        source,
+        "--passes",
+        "DecomposeCz,SuperOpt",
+        "--superopt-gates",
+        "cz",
+        *extra,
+    )
+    assert "cz " not in out and "cx " in out
+    assert "cz " in optimize(tmp_path, source, "-O1", "--fixpoint")

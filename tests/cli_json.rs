@@ -811,3 +811,106 @@ fn explicit_synthesis_reports_certified_error_in_both_streams() {
             .contains("accepted_angle_per_input_gate")
     );
 }
+
+#[test]
+fn flat_pass_counts_use_the_same_statement_units_on_both_sides() {
+    let source = "OPENQASM 2.0; include \"qelib1.inc\"; qreg q[2]; swap q[0],q[1];";
+    let run = Tzap::new(&["-", "--passes", "CancelGates,PhaseFoldRand", "--json"])
+        .stdin(source)
+        .run()
+        .ok(source);
+    let json = Json::parse(&run.stdout);
+    assert_eq!(json.at("metrics/input/gates").as_usize(), 3);
+    assert_eq!(json.at("metrics/output/gates").as_usize(), 3);
+    let passes = json.get("passes").arr();
+    assert_eq!(passes.len(), 2);
+    for pass in passes {
+        assert_eq!(pass.get("input_gates").as_usize(), 3);
+        assert_eq!(pass.get("output_gates").as_usize(), 3);
+    }
+    assert!(!run.stderr.contains("1 → 3 gates"), "{}", run.stderr);
+}
+
+#[test]
+fn program_gate_names_follow_the_statements_that_reach_the_output() {
+    for (source, names) in [
+        (
+            "OPENQASM 2.0; include \"qelib1.inc\"; qreg q[2]; h q[1]; h q[1]; u1(pi/5) q[0]; cu1(pi/6) q[0],q[1]; barrier q;",
+            &["u1", "cu1"][..],
+        ),
+        (
+            "OPENQASM 2.0; include \"qelib1.inc\"; gate foo a { z a; } qreg q[1]; creg c[1]; if(c==0) foo q[0]; barrier q; measure q -> c;",
+            &["measure", "foo"],
+        ),
+        (
+            "OPENQASM 2.0; qreg q[1]; creg c[1]; if(c==0) U(0,0,pi/4) q[0]; if(c==0) U(0,0,pi/4) q[0];",
+            &["U"],
+        ),
+        (
+            "OPENQASM 3.1; qubit q; U(0,0,pi/4) q; U(0,0,pi/4) q;",
+            &["U"],
+        ),
+        (
+            "OPENQASM 3.1; include \"stdgates.inc\"; gate foo a { y a; } qubit[3] q; bit b = measure q[0]; if (b) { ctrl(2) @ z q[0],q[1],q[2]; }",
+            &["measure", "ctrl(2) @ z"],
+        ),
+    ] {
+        let run = Tzap::new(&["-", "-q", "-O1", "--json"])
+            .stdin(source)
+            .run()
+            .ok(source);
+        let report = Json::parse(&run.stdout);
+        assert_eq!(report.at("output/gate_set").strings(), names, "{source}");
+    }
+}
+
+#[test]
+fn timed_calls_keep_their_names_and_custom_two_qubit_calls_are_counted() {
+    let source = r#"OPENQASM 3.1; include "stdgates.inc";
+        gate pair a,b { h a; cx a,b; }
+        qubit[2] q; x[1dt] q[0]; inv @ s[2dt] q[0]; pair q[0],q[1];"#;
+    let out = Tzap::new(&["-", "-O1", "--json"])
+        .stdin(source)
+        .run()
+        .ok(source);
+    let report = Json::parse(&out.stdout);
+    assert_eq!(
+        report.at("output/gate_set").strings(),
+        ["x", "inv @ s", "pair"]
+    );
+    assert_eq!(report.at("metrics/output/two_qubit").as_usize(), 1);
+    Tzap::new(&["-", "-O1", "--to-clifford-t"])
+        .stdin(source)
+        .run()
+        .failed(source);
+}
+
+#[test]
+fn unchanged_builtin_spelling_does_not_report_a_reduction() {
+    for source in [
+        "OPENQASM 3.0; qubit q; U(pi/2,0,pi) q;",
+        "OPENQASM 2.0; qreg q[1]; barrier q; U(pi/2,0,pi) q[0];",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("out.qasm");
+        let out = Tzap::new(&[
+            "-",
+            "-O1",
+            "--decompose-rotations",
+            "--json",
+            "-o",
+            path.to_str().unwrap(),
+        ])
+        .stdin(source)
+        .run()
+        .ok(source);
+        assert_eq!(read(&path), source);
+        let report = Json::parse(&out.stdout);
+        for field in ["gates", "depth"] {
+            assert_eq!(
+                report.at(&format!("metrics/input/{field}")).as_usize(),
+                report.at(&format!("metrics/output/{field}")).as_usize()
+            );
+        }
+    }
+}

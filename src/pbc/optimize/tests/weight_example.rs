@@ -16,10 +16,10 @@ fn cx(control: u32, target: u32) -> Gate {
 
 /// `cx q0,q1; t q1; t q1; tdg q1; cx q0,q1; h q0; cx q1,q0; t q0`.
 fn input() -> Circuit {
-    Circuit {
-        num_qubits: 2,
-        num_cbits: 0,
-        gates: vec![
+    Circuit::from_gates(
+        2,
+        0,
+        vec![
             cx(0, 1),
             Gate::t(1),
             Gate::t(1),
@@ -29,7 +29,8 @@ fn input() -> Circuit {
             cx(1, 0),
             Gate::t(0),
         ],
-    }
+    )
+    .unwrap()
 }
 
 /// The output Clifford C from converting the input: its Clifford gates, in

@@ -613,6 +613,104 @@ fn json_and_stdout_output_cannot_be_combined() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn svg_cannot_overwrite_an_input_also_open_as_a_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.qasm");
+    let original = fs::read(TEST_QASM).unwrap();
+    fs::write(&input, &original).unwrap();
+    let fd = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&input)
+        .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tzap"))
+        .arg(&input)
+        .args(["-O1", "--visualize-pbc", "/dev/fd/0"])
+        .stdin(fd)
+        .output()
+        .unwrap();
+    let run = support::Run::from(output).failed("SVG aliases input descriptor");
+    assert!(run.stderr.contains("overwrite the input"), "{}", run.stderr);
+    assert_eq!(fs::read(input).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn descriptor_aliases_cannot_mix_stdout_writers() {
+    let dir = tempfile::tempdir().unwrap();
+    let alias = dir.path().join("alias");
+    std::os::unix::fs::symlink("/dev/stdout", &alias).unwrap();
+    for path in ["/dev/stdout", "/dev/fd/1", alias.to_str().unwrap()] {
+        for flags in [
+            &["--json", "-o", path][..],
+            &["--json", "--visualize-pbc", path],
+            &["-o", "-", "--visualize-pbc", path],
+            &["-o", "/dev/stdout", "--visualize-pbc", path],
+        ] {
+            let mut args = vec![TEST_QASM, "-O1"];
+            args.extend_from_slice(flags);
+            let run = tzap(&args).failed("conflicting descriptor aliases");
+            assert!(run.stderr.contains("stdout"), "{}", run.stderr);
+        }
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_redirected_stdout_alias_can_coexist_with_a_distinct_drawing() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("out.qasm");
+    let drawing = dir.path().join("drawing.svg");
+    fs::write(&drawing, "old drawing").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_tzap"))
+        .args([TEST_QASM, "-O1", "-o", "/dev/stdout", "--visualize-pbc"])
+        .arg(&drawing)
+        .stdout(fs::File::create(&file).unwrap())
+        .output()
+        .unwrap();
+    support::Run::from(output).ok("redirected circuit and separate drawing");
+    assert_valid_qasm(&read(&file), "redirected circuit");
+    assert!(read(&drawing).starts_with("<svg"));
+}
+
+#[test]
+fn stdout_redirected_to_a_file_cannot_also_receive_a_second_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("report.json");
+    fs::write(&path, "sentinel").unwrap();
+    let linked = dir.path().join("linked");
+    fs::hard_link(&path, &linked).unwrap();
+    for flags in [
+        &["--json", "-o"][..],
+        &["--json", "--visualize-pbc"],
+        &["-o", "-", "--visualize-pbc"],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_tzap"))
+            .args([TEST_QASM, "-O1"])
+            .args(flags)
+            .arg(&linked)
+            .stdout(fs::OpenOptions::new().write(true).open(&path).unwrap())
+            .output()
+            .unwrap();
+        let run = support::Run::from(output).failed("conflicting redirected stdout");
+        assert!(run.stderr.contains("stdout"), "{}", run.stderr);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "sentinel");
+    }
+}
+
+#[test]
+fn explicit_conversion_without_chunked_passes_is_serial() {
+    let run = tzap(&[TEST_QASM, "--passes", "ToCliffordT", "--parallel", "--json"])
+        .ok("serial conversion");
+    assert!(!Json::parse(&run.stdout).at("options/parallel").as_bool());
+    assert!(
+        run.stderr
+            .contains("--parallel/--no-parallel has no effect")
+    );
+}
+
 /// `--json` alongside a file destination is the useful combination, and both
 /// arrive intact.
 #[test]

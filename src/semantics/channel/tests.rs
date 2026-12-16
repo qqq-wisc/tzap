@@ -29,11 +29,8 @@ fn classical_projection_of_signed_y_has_transposed_complex_entries() {
 }
 
 fn circuit(n: usize, cbits: usize, gates: Vec<Gate>) -> Circuit {
-    Circuit {
-        num_qubits: n,
-        num_cbits: cbits,
-        gates,
-    }
+    // Include intentionally malformed operands when testing channel validation.
+    Circuit::with_cbits(n, cbits).replacing_gates(gates)
 }
 fn measure(q: u32, c: u32) -> Gate {
     Gate::measure { qubit: q, cbit: c }

@@ -487,22 +487,32 @@ def runDefaultStage (c : RawCircuit) (o : Options) (forbidden : GateSet) : IO Ra
   let (cfg, _, murm) ← prepareMurm c o forbidden names
   runConfigured cfg murm c { o with passes := none }
 
-/-- Run an explicit pipeline once.  SuperOpt is handled at the pass boundary so `auto`
-observes every preceding transformation, including an explicit decomposition. -/
-def runExplicitSweep (c : RawCircuit) (o : Options) : List PassName → IO RawCircuit
-  | [] => pure c
-  | name :: names => do
-      let (cfg, murmCfg, murm) ← prepareMurm c o GateSet.empty [name]
-      let next ← if name == .SuperOpt && murmCfg.basis.isEmpty then pure c
-        else runConfigured cfg murm c { o with passes := some [name], fixpoint := false }
-      runExplicitSweep next o names
+/-- Keep explicitly lowered gate families out of subsequent synthesis tables. -/
+def afterLowering (excluded : GateSet) : PassName → GateSet
+  | .DecomposeCz => excluded.insert .cz
+  | .DecomposeToffoli => (excluded.insert .ccx).insert .ccz
+  | _ => excluded
+
+def runExplicitSweep (c : RawCircuit) (o : Options) (names : List PassName)
+    (forbidden : GateSet := GateSet.empty) : IO RawCircuit := do
+  let mut next := c
+  let mut excluded := forbidden
+  for name in names do
+    let (cfg, key, m) ← prepareMurm next o excluded [name]
+    unless name == .SuperOpt && key.basis.isEmpty do
+      next ← runConfigured cfg m next { o with passes := some [name], fixpoint := false }
+    excluded := afterLowering excluded name
+  return next
 
 /-- Repeat an explicit pipeline while it strictly shrinks the circuit. -/
-def runExplicitFixpoint : Nat → RawCircuit → Options → List PassName → IO RawCircuit
-  | 0, c, _, _ => pure c
-  | fuel + 1, c, o, names => do
-      let next ← runExplicitSweep c o names
-      if next.gates.length < c.gates.length then runExplicitFixpoint fuel next o names
+def runExplicitFixpoint (fuel : Nat) (c : RawCircuit) (o : Options) (names : List PassName)
+    (forbidden : GateSet := GateSet.empty) : IO RawCircuit :=
+  match fuel with
+  | 0 => pure c
+  | remaining + 1 => do
+      let next ← runExplicitSweep c o names forbidden
+      if next.gates.length < c.gates.length then
+        runExplicitFixpoint remaining next o names (names.foldl afterLowering forbidden)
       else pure next
 
 /-- Run the optimizer. Loads the stage's MURM when the pipeline needs one, then

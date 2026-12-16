@@ -90,14 +90,14 @@ pub fn phase_fold_pauli(circuit: &Circuit) -> Circuit {
 fn phase_fold_pauli_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Circuit {
     let lowered = crate::angle::lowered_if_needed(circuit);
     let circuit = &lowered;
-    let n = circuit.num_qubits;
+    let n = circuit.num_qubits();
     if !frame_fits(n) || !well_formed(circuit) {
         return (**circuit).clone();
     }
-    let labels: Vec<_> = (0..circuit.num_qubits)
+    let labels: Vec<_> = (0..circuit.num_qubits())
         .map(|_| (random_label(), random_label()))
         .collect();
-    let sliced = circuit.num_qubits <= MAX_SLICED_QUBITS;
+    let sliced = circuit.num_qubits() <= MAX_SLICED_QUBITS;
     fold_with_context(circuit, &labels, MAX_ATTEMPT_STEPS, sliced, ctx)
 }
 
@@ -134,7 +134,7 @@ fn fold_with_context(
     sliced: bool,
     ctx: &mut AngleContext,
 ) -> Circuit {
-    let n = circuit.num_qubits;
+    let n = circuit.num_qubits();
     let l = n.div_ceil(64).max(1);
     // The exact frame has 2n rows of 2l words. Bound it before allocating it,
     // even for a circuit with very few rotations.
@@ -161,7 +161,7 @@ fn fold_with_context(
 /// Every gate kind is handled; the input must only be well formed (qubits
 /// in range and distinct, finite angles). Anything else is left as is.
 fn well_formed(circuit: &Circuit) -> bool {
-    let n = circuit.num_qubits;
+    let n = circuit.num_qubits();
     circuit.gates.iter().all(|g| {
         let (len, mut qubits) = qubit_operands(g);
         let qubits = &mut qubits[..len];
@@ -1188,7 +1188,7 @@ mod tests {
             c,
             labels,
             MAX_ATTEMPT_STEPS,
-            c.num_qubits <= MAX_SLICED_QUBITS,
+            c.num_qubits() <= MAX_SLICED_QUBITS,
         )
     }
 
@@ -1936,7 +1936,7 @@ mod tests {
     /// its images of the matrix units |i⟩⟨j|, from dense unitary segments and
     /// the reset map ρ ↦ Σ_b |0⟩⟨b| ρ |b⟩⟨0|.
     fn reset_channel(c: &Circuit) -> Vec<Vec<Vec<C>>> {
-        let n = c.num_qubits;
+        let n = c.num_qubits();
         let d = 1usize << n;
         let mut steps: Vec<Result<Vec<Vec<C>>, usize>> = Vec::new();
         let mut segment = Circuit::new(n);

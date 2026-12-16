@@ -17,8 +17,10 @@ mod gate_tests;
 mod inline;
 mod scan;
 
-use crate::circuit::{CBit, Circuit, Gate, GateKind, GateSet, Qubit};
+use crate::circuit::{Circuit, Gate, GateKind, GateSet, Qubit};
+use crate::registers::{RegisterBuilder, RegisterKind, RegisterLayout, RegisterSpec};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 
 /// Frontend resource limits for custom calls, native broadcasts, and expressions.
 /// Ordinary flat circuits are not capped by `expanded_gates`.
@@ -69,22 +71,18 @@ pub fn parse_numeric_sdk(qasm: &str) -> Result<Circuit, String> {
     parse_with(qasm, ParseLimits::default(), true, None)
 }
 
-/// A measured flat circuit would serialize every destination as c[i].
-/// Use the program writer when the user has a different register layout.
-pub(crate) fn needs_classical_layout(source: &str) -> bool {
-    if !source.contains("measure") {
-        return false;
-    }
-    let mut scanner = scan::Scanner::new(source);
-    let mut named = false;
-    while let Ok(Some(stmt)) = scanner.next() {
-        match scan::identifier(stmt.text.trim()) {
-            ("creg", rest) => named |= scan::identifier(rest.trim()).0 != "c",
-            ("measure", _) => return named,
-            _ => {}
-        }
-    }
-    false
+/// A source can legally name storage after a gate it never imports.
+/// Prefer the program writer when adding an include would capture a name.
+pub(crate) fn needs_source_names(circuit: &Circuit) -> bool {
+    library_conflict(circuit.register_layout()).is_some()
+}
+
+fn library_conflict(layout: &RegisterLayout) -> Option<&str> {
+    layout
+        .declarations()
+        .iter()
+        .map(|d| d.name())
+        .find(|name| definitions::Registry::library_name(name))
 }
 
 /// Parse resolved OpenQASM 2.0 source as a set of independently optimizable regions.
@@ -107,6 +105,7 @@ fn parse_with(
 ) -> Result<Circuit, String> {
     let mut angles = AngleParser {
         numeric_literals,
+        nesting: limits.expression_depth,
         program: program.is_some(),
         context: crate::angle::AngleContext::with_limits(crate::angle::Limits {
             max_depth: limits
@@ -122,12 +121,13 @@ fn parse_with(
     let mut scanner = scan::Scanner::new(qasm);
     let mut header_end = scanner.position();
     let mut relocate_library = false;
+    // An include can follow a register declaration or be added by the
+    // strict writer. Without it these names are valid register names.
+    let mut library_conflict = None;
     let mut registry = definitions::Registry::default();
     let mut budget = inline::Budget::default();
-    let mut registers = Vec::new();
-    let mut cregisters = Vec::new();
-    let mut num_qubits = 0usize;
-    let mut num_cbits = 0usize;
+    let mut registers = RegisterBuilder::default();
+    let mut declaration_lines = Vec::new();
     let mut gates = Vec::new();
     let mut seen_gate = false;
     let mut first = true;
@@ -146,7 +146,7 @@ fn parse_with(
         }
         first = false;
         let (guard, text, (keyword, rest)) = if keyword == "if" && program.is_some() {
-            let (guard, body) = blocks::guarded(rest.trim(), &cregisters, line_num)?;
+            let (guard, body) = blocks::guarded(rest.trim(), &registers, line_num)?;
             (Some(guard), body, scan::identifier(body))
         } else {
             (None, text, (keyword, rest))
@@ -186,7 +186,6 @@ fn parse_with(
                 line_num,
                 (keyword == "gate").then_some(&mut scanner),
                 &registers,
-                &cregisters,
                 Evaluation {
                     limits,
                     angles: &mut angles,
@@ -270,20 +269,16 @@ fn parse_with(
                 if !scan::valid_name(name) || !rest[close + 1..].trim().is_empty() {
                     return Err(format!("line {line_num}: invalid {keyword} declaration"));
                 }
-                if registry.contains(name)
-                    || (program.is_some()
-                        && registers
-                            .iter()
-                            .chain(&cregisters)
-                            .any(|(n, _, _)| n == name))
-                    || (if keyword == "qreg" {
-                        &registers
-                    } else {
-                        &cregisters
-                    })
-                    .iter()
-                    .any(|(n, _, _)| n == name)
-                {
+                if library_conflict.is_none() && definitions::Registry::library_name(name) {
+                    library_conflict = Some((line_num, name.to_owned()));
+                }
+                if let Some(index) = registers.index(name) {
+                    return Err(format!(
+                        "line {line_num}: duplicate or conflicting register name '{name}' (first declared on line {})",
+                        declaration_lines[index]
+                    ));
+                }
+                if registry.contains(name) {
                     return Err(format!(
                         "line {line_num}: duplicate or conflicting register name '{name}'"
                     ));
@@ -291,33 +286,31 @@ fn parse_with(
                 let text = rest[open + 1..close].trim();
                 let size = scan::nninteger(text)
                     .ok_or_else(|| format!("line {line_num}: bad {keyword} size '{text}'"))?;
-                let (lookup, count, noun) = if keyword == "qreg" {
-                    (&mut registers, &mut num_qubits, "qubits")
+                let spec = if keyword == "qreg" {
+                    RegisterSpec::quantum(name, size)
                 } else {
-                    (&mut cregisters, &mut num_cbits, "classical bits")
+                    RegisterSpec::classical(name, size)
                 };
-                let offset = *count;
-                *count = count
-                    .checked_add(size)
-                    .filter(|n| *n <= u32::MAX as usize)
-                    .ok_or_else(|| {
-                        format!(
-                            "line {line_num}: circuit declares more {noun} than the {} supported",
-                            u32::MAX
-                        )
-                    })?;
-                lookup.push((name.to_owned(), offset, size));
+                registers
+                    .push(spec)
+                    .map_err(|e| format!("line {line_num}: {e}"))?;
+                declaration_lines.push(line_num);
             }
             "measure" => {
                 seen_gate = true;
+                let (q, c) = rest
+                    .split_once("->")
+                    .ok_or_else(|| format!("line {line_num}: measure missing '->'"))?;
+                let q = inline::operand(q, &registers, line_num, false)?;
+                let c = inline::operand(c, &registers, line_num, true)?;
+                let width = q.width();
+                if width != c.width() {
+                    return Err(format!(
+                        "line {line_num}: measure operand size mismatch ({width} qubits, {} cbits)",
+                        c.width()
+                    ));
+                }
                 if let Some(p) = program.as_deref_mut() {
-                    let (q, c) = rest
-                        .split_once("->")
-                        .ok_or_else(|| format!("line {line_num}: measure missing '->'"))?;
-                    let width = operand_width(q, &registers, line_num, false)?;
-                    if width != operand_width(c, &cregisters, line_num, true)? {
-                        return Err(format!("line {line_num}: measure operand size mismatch"));
-                    }
                     if guarded_measure || width == 0 || width > p.budget || width > 1_000_000 {
                         block.finish(p, &mut gates, &registers, registry.library);
                         p.fixed.gates += width;
@@ -329,25 +322,33 @@ fn parse_with(
                         p.budget -= width;
                     }
                 }
-                let start = gates.len();
-                for (qubit, cbit) in parse_measure(rest, &registers, &cregisters, line_num)? {
-                    gates.push(Gate::measure { qubit, cbit });
+                if matches!(q, inline::Operand::Register { .. })
+                    || matches!(c, inline::Operand::Register { .. })
+                {
+                    budget.broadcast(width, limits, keyword, line_num, &mut gates)?;
                 }
+                let start = gates.len();
+                gates.extend((0..width).map(|lane| Gate::measure {
+                    qubit: q.at(lane),
+                    cbit: c.at(lane),
+                }));
                 if program.is_some() {
                     block.measure(statement.span, start..gates.len());
                 }
             }
             "reset" => {
                 seen_gate = true;
+                let q = inline::operand(rest, &registers, line_num, false)?;
                 if let Some(p) = program.as_deref_mut() {
-                    p.fixed.gates += operand_width(rest, &registers, line_num, false)?;
+                    p.fixed.gates += q.width();
                     p.fixed.depth += 1;
                     p.fixed_set.insert(GateKind::Reset);
                     continue;
                 }
-                for q in expand_qubit_operand(rest, &registers, line_num)? {
-                    gates.push(Gate::reset(q));
+                if let inline::Operand::Register { width, .. } = q {
+                    budget.broadcast(width, limits, keyword, line_num, &mut gates)?;
                 }
+                gates.extend((0..q.width()).map(|lane| Gate::reset(q.at(lane))));
             }
             _ => {
                 seen_gate = true;
@@ -393,17 +394,33 @@ fn parse_with(
             }
         }
     }
-    if let Some(p) = program {
+    if let Some(p) = program.as_deref_mut() {
         block.finish(p, &mut gates, &registers, registry.library);
-        p.num_qubits = num_qubits;
-        if p.strict && (relocate_library || !registry.library) && !p.regions.is_empty() {
+        p.num_qubits = registers.layout().num_qubits();
+        if relocate_library
+            || (p.strict
+                && !registry.library
+                && p.regions()
+                    .any(|c| c.gates().iter().any(|g| !matches!(g, Gate::measure { .. }))))
+        {
+            registry.library = true;
             p.overrides.insert(
                 0,
                 (header_end..header_end, "\ninclude \"qelib1.inc\";\n".into()),
             );
         }
     }
-    let mut circuit = Circuit::with_cbits(num_qubits, num_cbits);
+    if registry.library
+        && let Some((line, name)) = library_conflict
+    {
+        return Err(format!(
+            "line {line}: register '{name}' conflicts with qelib1.inc"
+        ));
+    }
+    let mut circuit = Circuit::from_layout(registers.finish());
+    if let Some(p) = program {
+        p.registers = Some(circuit.shared_layout());
+    }
     circuit.gates = gates;
     Ok(circuit)
 }
@@ -412,13 +429,148 @@ fn parse_with(
 /// the native gate.
 pub(crate) const CCZ_DEFINITION: &str = "gate ccz a,b,c { h c; ccx a,b,c; h c; }";
 
-/// Serialize a circuit to OpenQASM 2.0.
+/// Serialize a concrete circuit to OpenQASM 2.0.
+///
+/// # Panics
+/// Panics for invalid operands, runtime symbols or unprintable angles.
+/// See [try_serialize] for fallible export.
 pub fn serialize(circuit: &Circuit) -> String {
+    try_serialize(circuit).expect("cannot serialize circuit as standalone OpenQASM 2")
+}
+
+/// Serialize with the default reader's angle limits. A runtime symbol
+/// cannot be exported without the declarations of its surrounding program.
+pub fn try_serialize(circuit: &Circuit) -> Result<String, String> {
+    circuit.try_to_qasm().map_err(|e| e.to_string())
+}
+
+/// Serialize with a single q register and optional c register, keeping all
+/// dense operand IDs. This deliberately discards names and register partitions.
+///
+/// # Panics
+/// Panics on an unrepresentable circuit. See [try_serialize_flattened].
+pub fn serialize_flattened(circuit: &Circuit) -> String {
+    try_serialize_flattened(circuit).expect("cannot serialize flattened OpenQASM 2")
+}
+
+/// Checked version of [serialize_flattened].
+pub fn try_serialize_flattened(circuit: &Circuit) -> Result<String, QasmWriteError> {
+    let layout = RegisterLayout::from_counts(circuit.num_qubits(), circuit.num_cbits());
+    write_circuit(circuit, &layout, false)
+}
+
+/// Failure to export a standalone OpenQASM 2 circuit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QasmWriteError {
+    InvalidOperand(crate::circuit::CircuitError),
+    UnsupportedWidth,
+    NameConflict(String),
+    Angle(String),
+}
+
+impl std::fmt::Display for QasmWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidOperand(e) => e.fmt(f),
+            Self::UnsupportedWidth => {
+                f.write_str("register width exceeds the OpenQASM 2 reader limit")
+            }
+            Self::NameConflict(name) => write!(
+                f,
+                "register '{name}' conflicts with a required gate declaration"
+            ),
+            Self::Angle(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for QasmWriteError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidOperand(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+// Standalone circuits have no source statements to fall back on. If a
+// register prevents importing qelib1, lower exactly to the built-in U and CX.
+// A register called ccz only prevents defining our extra helper.
+fn standalone_gates<'a>(
+    circuit: &'a Circuit,
+    layout: &RegisterLayout,
+) -> Result<Cow<'a, Circuit>, QasmWriteError> {
+    use crate::decompose::{
+        DecomposeCz, DecomposeToffoli, expand_controlled_rotation, fixed_terms,
+    };
+    use crate::pass::Pass;
+    if library_conflict(layout).is_none() {
+        if layout.declarations().iter().any(|d| d.name() == "ccz") {
+            let mut out = circuit.clone();
+            Emission::prepare(&mut out);
+            return Ok(Cow::Owned(out));
+        }
+        return Ok(Cow::Borrowed(circuit));
+    }
+    let mut out = circuit.empty_like();
+    for gate in circuit.gates() {
+        let mut result = Ok(());
+        for_each_emitted(gate, |g| {
+            if let Some(terms) = fixed_terms(g) {
+                out.gates.extend(terms);
+            } else {
+                match expand_controlled_rotation(g) {
+                    Ok(Some(terms)) => out.gates.extend(terms),
+                    Ok(None) => out.gates.push(g.clone()),
+                    Err(e) => result = Err(QasmWriteError::Angle(e.to_string())),
+                }
+            }
+        });
+        result?;
+    }
+    if out.has_toffoli() || out.has_ccz() {
+        out = DecomposeToffoli.run(&out);
+    }
+    if out.gate_set().contains(GateKind::Cz) {
+        out = DecomposeCz.run(&out);
+    }
+    Ok(Cow::Owned(out))
+}
+
+pub(crate) fn try_serialize_named(circuit: &Circuit) -> Result<String, QasmWriteError> {
+    write_circuit(circuit, circuit.register_layout(), false)
+}
+
+fn write_circuit(
+    circuit: &Circuit,
+    layout: &RegisterLayout,
+    numeric: bool,
+) -> Result<String, QasmWriteError> {
     use std::fmt::Write;
+    circuit
+        .check_operands(0)
+        .map_err(QasmWriteError::InvalidOperand)?;
+    if circuit.num_qubits() > u32::MAX as usize || circuit.num_cbits() > u32::MAX as usize {
+        return Err(QasmWriteError::UnsupportedWidth);
+    }
+    let conflict = library_conflict(layout);
+    if numeric
+        && let Some(name) = conflict
+        && circuit
+            .gates()
+            .iter()
+            .any(|g| !matches!(g, Gate::measure { .. } | Gate::reset(_) | Gate::cnot { .. }))
+    {
+        // U needs symbolic pi constants for fixed gates. Numeric-only SDKs
+        // require their named definitions instead.
+        return Err(QasmWriteError::NameConflict(name.to_owned()));
+    }
+    let circuit = standalone_gates(circuit, layout)?;
     let mut s = String::new();
     writeln!(s, "OPENQASM 2.0;").unwrap();
-    writeln!(s, "include \"qelib1.inc\";").unwrap();
-    // qelib1.inc does not declare ccz; define it so the output is standalone.
+    if conflict.is_none() {
+        writeln!(s, "include \"qelib1.inc\";").unwrap();
+    }
     if circuit.has_ccz()
         || circuit
             .gates()
@@ -427,43 +579,39 @@ pub fn serialize(circuit: &Circuit) -> String {
     {
         writeln!(s, "{CCZ_DEFINITION}").unwrap();
     }
-    writeln!(s, "qreg q[{}];", circuit.num_qubits).unwrap();
-    if circuit.num_cbits > 0 {
-        writeln!(s, "creg c[{}];", circuit.num_cbits).unwrap();
+    for decl in layout.declarations() {
+        writeln!(
+            s,
+            "{} {}[{}];",
+            decl.kind().keyword(),
+            decl.name(),
+            decl.size()
+        )
+        .unwrap();
     }
     for gate in &circuit.gates {
-        write_gate(&mut s, gate);
+        let mut result = Ok(());
+        for_each_emitted(gate, |g| {
+            if result.is_ok() {
+                result = write_statement(&mut s, g, layout, conflict.is_some(), numeric)
+                    .map_err(QasmWriteError::Angle);
+            }
+        });
+        result?;
     }
-    s
+    Ok(s)
 }
 
-pub(crate) fn serialize_numeric(circuit: &Circuit) -> String {
-    let exact = serialize(circuit);
-    let mut out = String::with_capacity(exact.len());
-    for line in exact.lines() {
-        if let Some(start) = line.find('(') {
-            let end =
-                start + 1 + find_matching_paren(&line[start + 1..]).expect("serialized parameter");
-            let a = crate::angle_expr::parse(&line[start + 1..end], 0).expect("validated scalar");
-            let value = a
-                .to_f64_exact()
-                .expect("numeric export checked exact representability");
-            out.push_str(&line[..start + 1]);
-            out.push_str(&crate::angle::real_token(value));
-            out.push_str(&line[end..]);
-        } else {
-            out.push_str(line);
-        }
-        out.push('\n');
-    }
-    out
+pub(crate) fn serialize_numeric(circuit: &Circuit) -> Result<String, String> {
+    write_circuit(circuit, circuit.register_layout(), true).map_err(|e| e.to_string())
 }
 
-/// Call `f` with each statement `serialize` writes for `gate`.
+/// Call `f` with the canonical qelib1 statements for `gate`.
 ///
 /// Gates absent from the original qelib1.inc are expanded exactly here, so
 /// metrics and gate sets computed through this function describe the emitted
-/// program rather than tzap's native gate list.
+/// program for ordinary layouts. See [emitted_gate_names] for layouts
+/// where register names prevent importing the library or defining CCZ.
 pub fn for_each_emitted(gate: &Gate, mut f: impl FnMut(&Gate)) {
     // Custom bodies are flat. Use a dynamic callback for the recursive
     // serializer so the generic callback type does not grow with depth.
@@ -526,7 +674,7 @@ fn for_each_emitted_inner(gate: &Gate, f: &mut dyn FnMut(&Gate)) {
     }
 }
 
-/// The statement name `serialize` writes for a kind `for_each_emitted` keeps.
+/// Canonical qelib1 statement name for a kind kept by `for_each_emitted`.
 pub const fn emitted_name(kind: GateKind) -> &'static str {
     match kind {
         GateKind::P => "u1",
@@ -535,75 +683,162 @@ pub const fn emitted_name(kind: GateKind) -> &'static str {
     }
 }
 
+/// Visit the gates as emitted for this circuit, including any expansion
+/// required by reserved register names. Metrics can also run on circuits
+/// that cannot be exported, in which case they use the canonical expansion.
+pub fn for_each_emitted_in(circuit: &Circuit, mut f: impl FnMut(&Gate)) {
+    let gates =
+        standalone_gates(circuit, circuit.register_layout()).unwrap_or(Cow::Borrowed(circuit));
+    for gate in gates.gates() {
+        for_each_emitted_inner(gate, &mut f);
+    }
+}
+
 /// Statement names in `serialize(circuit)`, in `GateKind` order.
 pub fn emitted_gate_names(circuit: &Circuit) -> Vec<&'static str> {
     let mut set = GateSet::EMPTY;
-    for gate in &circuit.gates {
-        for_each_emitted(gate, |g| set.insert(g.kind()));
+    for_each_emitted_in(circuit, |g| set.insert(g.kind()));
+    if needs_source_names(circuit) {
+        let mut names = Vec::new();
+        for kind in set.iter() {
+            let name = match kind {
+                GateKind::Cx => "CX",
+                GateKind::Measure | GateKind::Reset => kind.name(),
+                _ => "U",
+            };
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
+    } else {
+        set.iter().map(emitted_name).collect()
     }
-    set.iter().map(emitted_name).collect()
 }
 
-fn write_gate(s: &mut String, gate: &Gate) {
-    for_each_emitted(gate, |g| write_statement(s, g));
+// Program output can mix unchanged calls and rewritten statements. The same
+// native operation can therefore appear as both p and u1 in a single file.
+pub(crate) fn statement_names(
+    source: &str,
+    names: &mut std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    let mut scanner = scan::Scanner::new(source);
+    while let Some(stmt) = scanner.next()? {
+        let (mut name, rest) = scan::identifier(stmt.text.trim());
+        match name {
+            "gate" => {
+                while let Some(body) = scanner.next()? {
+                    if body.end == b'}' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            "OPENQASM" | "include" | "opaque" | "qreg" | "creg" | "barrier" | "" => continue,
+            "if" => {
+                let (_, body) = rest.split_once(')').ok_or("missing guard terminator")?;
+                name = scan::identifier(body.trim_start()).0;
+            }
+            _ => {}
+        }
+        if !names.contains(name) {
+            names.insert(name.to_owned());
+        }
+    }
+    Ok(())
 }
 
-fn write_statement(s: &mut String, gate: &Gate) {
+// Keep the hot path for small rotations allocation-free. Large exact
+// values can have a compact input spelling but no readable canonical sum.
+fn needs_reader_check(angle: &crate::angle::Angle) -> bool {
+    angle.coefficient_bits() > 1023
+        || angle.expression_nodes() > 64
+        || angle.expression_depth() >= 16
+}
+
+pub(crate) fn fold_is_exportable(angle: &crate::angle::Angle) -> bool {
+    !needs_reader_check(angle) || angle.has_symbols() || checked_parameter(angle).is_ok()
+}
+
+fn checked_parameter(angle: &crate::angle::Angle) -> Result<String, String> {
+    if angle.has_symbols() {
+        return Err("cannot emit a symbolic angle in standalone OpenQASM 2".into());
+    }
+    if let Some(source) = angle.qasm_source() {
+        return Ok(source.to_owned());
+    }
+    let limits = crate::angle::Limits::default();
+    let text = angle
+        .to_expression_string(limits.max_source_bytes)
+        .map_err(|e| format!("cannot emit exact angle within reader limits: {e}"))?;
+    // Recheck unusually large or deeply nested expressions. Decimal scaling
+    // and added parentheses can cost more to read than the original input.
+    if text.len() > limits.max_source_bytes / 16 || needs_reader_check(angle) {
+        let parsed = crate::angle::AngleContext::default()
+            .parse(&text)
+            .map_err(|e| format!("cannot reparse emitted angle: {e}"))?;
+        if parsed != *angle {
+            return Err("emitted angle changed value".into());
+        }
+    }
+    Ok(text)
+}
+
+fn write_statement(
+    s: &mut String,
+    gate: &Gate,
+    layout: &RegisterLayout,
+    builtins: bool,
+    numeric: bool,
+) -> Result<(), String> {
     use std::fmt::Write;
-    match gate {
-        Gate::Custom(_)
-        | Gate::sx(_)
-        | Gate::swap(..)
-        | Gate::crx { .. }
-        | Gate::cry { .. }
-        | Gate::cswap { .. } => {
-            unreachable!("for_each_emitted expands {}", gate.kind().name())
+    if builtins && !matches!(gate, Gate::reset(_) | Gate::measure { .. }) {
+        if matches!(gate, Gate::cnot { .. }) {
+            s.push_str("CX");
+        } else {
+            let name = crate::qasm3::builtin(gate, |a| checked_parameter(a).ok())
+                .ok_or("cannot emit operation as a standalone OpenQASM 2 builtin")?;
+            s.push_str(&name);
         }
-        Gate::rz(theta, _) | Gate::rx(theta, _) | Gate::ry(theta, _) | Gate::p(theta, _) => {
-            write!(s, "{}({theta}) ", emitted_name(gate.kind())).unwrap();
-        }
-        Gate::cp { lambda, .. } => {
-            write!(s, "{}({lambda}) ", emitted_name(gate.kind())).unwrap();
-        }
-        Gate::crz { theta, .. } => {
-            write!(s, "crz({theta}) ").unwrap();
-        }
-        Gate::x(_)
-        | Gate::h(_)
-        | Gate::s(_)
-        | Gate::sdg(_)
-        | Gate::z(_)
-        | Gate::t(_)
-        | Gate::tdg(_)
-        | Gate::y(_)
-        | Gate::reset(_)
-        | Gate::measure { .. }
-        | Gate::cnot { .. }
-        | Gate::cz { .. }
-        | Gate::cy { .. }
-        | Gate::ch { .. }
-        | Gate::ccx { .. }
-        | Gate::ccz { .. } => {
-            s.push_str(gate.kind().name());
-            s.push(' ');
+    } else {
+        s.push_str(emitted_name(gate.kind()));
+        if let Some(angle) = gate.angle() {
+            let parameter = if numeric {
+                crate::angle::real_token(
+                    angle
+                        .to_f64_exact()
+                        .ok_or("inexact numeric SDK parameter")?,
+                )
+            } else {
+                checked_parameter(angle)?
+            };
+            write!(s, "({parameter})").unwrap();
         }
     }
+    s.push(' ');
     let (arity, qubits) = crate::circuit::qubit_operands(gate);
     for (index, &qubit) in qubits[..arity].iter().enumerate() {
         if index != 0 {
             s.push(',');
         }
-        write!(s, "q[{qubit}]").unwrap();
+        write!(s, "{}", layout.quantum(qubit).expect("validated qubit")).unwrap();
     }
     if let Gate::measure { cbit, .. } = *gate {
         s.push_str(" -> ");
-        write!(s, "c[{cbit}]").unwrap();
+        write!(
+            s,
+            "{}",
+            layout.classical(cbit).expect("validated classical bit")
+        )
+        .unwrap();
     }
     s.push_str(";\n");
+    Ok(())
 }
 
 #[derive(Default)]
 struct AngleParser {
+    nesting: usize,
     program: bool,
     unproved: bool,
     numeric_literals: bool,
@@ -636,7 +871,7 @@ fn parse_math_angle_with(
     if let Some(a) = parser.cache.get(source) {
         return Ok(a.clone());
     }
-    let mut result = parser.context.parse(source);
+    let mut result = parser.context.parse_with_nesting(source, parser.nesting);
     if matches!(
         result,
         Err(crate::angle::AngleError::Limit(
@@ -646,148 +881,18 @@ fn parse_math_angle_with(
         // Rotate the bounded weak lookup table, not the owned scalar storage.
         // Per-expression limits are still enforced on the retry.
         parser.context.clear_interner();
-        result = parser.context.parse(source);
+        result = parser.context.parse_with_nesting(source, parser.nesting);
     }
-    let a = result.map_err(|e| format!("line {line}: {e}"))?;
+    let mut a = result.map_err(|e| format!("line {line}: {e}"))?;
+    // Powers and distribution can expand short inputs beyond the default
+    // reader budget. Preserve the trusted spelling only for that exact value.
+    if !fold_is_exportable(&a) {
+        a.retain_qasm_source(source);
+    }
     if parser.cache.len() < 512 && source.len() <= 128 {
         parser.cache.insert(source.to_string(), a.clone());
     }
     Ok(a)
-}
-
-/// Find the position of the closing `)` that matches depth 0,
-/// accounting for nested parentheses. Returns the index into `s`.
-fn find_matching_paren(s: &str) -> Option<usize> {
-    let mut depth = 0usize;
-    for (i, c) in s.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' if depth == 0 => return Some(i),
-            ')' => depth -= 1,
-            _ => {}
-        }
-    }
-    None
-}
-
-fn operand_width(
-    s: &str,
-    regs: &[(String, usize, usize)],
-    line: usize,
-    classical: bool,
-) -> Result<usize, String> {
-    if s.contains(',') {
-        return if classical {
-            resolve_cbits(s, regs, line).map(|v| v.len())
-        } else {
-            resolve_qubits(s, regs, line).map(|v| v.len())
-        };
-    }
-    match inline::operand(s, regs, line, classical)? {
-        inline::Operand::Indexed(_) => Ok(1),
-        inline::Operand::Register { width, .. } => Ok(width),
-    }
-}
-
-/// Parse a measure statement body (without the `measure ` prefix) and return one or more
-/// (qubit, cbit) pairs. Supports both the indexed form `measure q[i] -> c[j];` and the
-/// register-broadcast form `measure q -> c;` (per OpenQASM 2.0 §3.4, broadcast requires
-/// same-size registers).
-fn parse_measure(
-    s: &str,
-    registers: &[(String, usize, usize)],
-    cregisters: &[(String, usize, usize)],
-    line_num: usize,
-) -> Result<Vec<(Qubit, CBit)>, String> {
-    let arrow = s
-        .find("->")
-        .ok_or_else(|| format!("line {line_num}: measure missing '->' (got '{s}')"))?;
-    let q_part = s[..arrow].trim();
-    let c_part = s[arrow + 2..].trim();
-    let qs = expand_qubit_operand(q_part, registers, line_num)?;
-    let cs = expand_cbit_operand(c_part, cregisters, line_num)?;
-    if qs.len() != cs.len() {
-        return Err(format!(
-            "line {line_num}: measure operand size mismatch ({} qubits, {} cbits)",
-            qs.len(),
-            cs.len()
-        ));
-    }
-    Ok(qs.into_iter().zip(cs).collect())
-}
-
-/// Expand a single qubit-operand (either `name[i]` or bare `name`) into a list of qubit
-/// indices. A bare register name expands to every qubit in the register, in order.
-fn expand_qubit_operand(
-    s: &str,
-    registers: &[(String, usize, usize)],
-    line_num: usize,
-) -> Result<Vec<Qubit>, String> {
-    let s = s.trim().trim_end_matches(';').trim();
-    if s.contains('[') {
-        // A bare register expands to arbitrarily many qubits, so this stays a
-        // `Vec`; only the per-gate subscript path is worth keeping inline.
-        return resolve_qubits(s, registers, line_num).map(Operands::into_vec);
-    }
-    let (_, offset, size) = registers
-        .iter()
-        .find(|(n, _, _)| n == s)
-        .ok_or_else(|| format!("line {line_num}: unknown register '{s}'"))?;
-    if *size > ParseLimits::default().expanded_gates {
-        return Err(format!(
-            "line {line_num}: register expansion limit exceeded"
-        ));
-    }
-    Ok((*offset..*offset + *size).map(|q| q as Qubit).collect())
-}
-
-fn expand_cbit_operand(
-    s: &str,
-    cregisters: &[(String, usize, usize)],
-    line_num: usize,
-) -> Result<Vec<CBit>, String> {
-    let s = s.trim().trim_end_matches(';').trim();
-    if s.contains('[') {
-        return resolve_cbits(s, cregisters, line_num);
-    }
-    let (_, offset, size) = cregisters
-        .iter()
-        .find(|(n, _, _)| n == s)
-        .ok_or_else(|| format!("line {line_num}: unknown classical register '{s}'"))?;
-    if *size > ParseLimits::default().expanded_gates {
-        return Err(format!(
-            "line {line_num}: register expansion limit exceeded"
-        ));
-    }
-    Ok((*offset..*offset + *size).map(|c| c as CBit).collect())
-}
-
-fn resolve_cbits(
-    s: &str,
-    registers: &[(String, usize, usize)],
-    line: usize,
-) -> Result<Vec<CBit>, String> {
-    definitions::comma_list(s)
-        .map(|part| match inline::operand(part, registers, line, true)? {
-            inline::Operand::Indexed(q) => Ok(q),
-            _ => Err(format!("line {line}: expected indexed cbit operand")),
-        })
-        .collect()
-}
-
-fn resolve_qubits(
-    s: &str,
-    registers: &[(String, usize, usize)],
-    line: usize,
-) -> Result<Operands, String> {
-    definitions::comma_list(s)
-        .map(
-            |part| match inline::operand(part, registers, line, false)? {
-                inline::Operand::Indexed(q) => Ok(q),
-                _ => Err(format!("line {line}: expected indexed qubit operand")),
-            },
-        )
-        .collect()
 }
 
 #[cfg(test)]
@@ -818,7 +923,7 @@ mod tests {
     fn z_from_qasm() {
         let qasm = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\nz q[0];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 1);
+        assert_eq!(c.num_qubits(), 1);
         assert_eq!(c.gates.len(), 1);
         assert!(matches!(&c.gates[0], Gate::z(0)));
     }
@@ -827,7 +932,7 @@ mod tests {
     fn sdg_from_qasm() {
         let qasm = "OPENQASM 2.0;\ninclude \"qelib1.inc\";\nqreg q[1];\nsdg q[0];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 1);
+        assert_eq!(c.num_qubits(), 1);
         assert_eq!(c.gates.len(), 1);
         assert!(matches!(&c.gates[0], Gate::sdg(0)));
     }
@@ -1402,8 +1507,8 @@ t q[0];
     fn creg_parsed() {
         let qasm = "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nh q[0];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 1);
-        assert_eq!(c.num_cbits, 1);
+        assert_eq!(c.num_qubits(), 1);
+        assert_eq!(c.num_cbits(), 1);
         assert_eq!(c.gates.len(), 1);
         assert!(matches!(&c.gates[0], Gate::h(0)));
     }
@@ -1422,8 +1527,8 @@ t q[0];
     fn measure_basic() {
         let qasm = "OPENQASM 2.0;\nqreg q[1];\ncreg c[1];\nmeasure q[0] -> c[0];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 1);
-        assert_eq!(c.num_cbits, 1);
+        assert_eq!(c.num_qubits(), 1);
+        assert_eq!(c.num_cbits(), 1);
         assert_eq!(c.gates.len(), 1);
         assert!(matches!(&c.gates[0], Gate::measure { qubit: 0, cbit: 0 }));
         assert!(c.has_measurement());
@@ -1496,7 +1601,7 @@ t q[0];
     }
 
     #[test]
-    fn programmatic_measure_skips_size_check() {
+    fn programmatic_measure_checks_bounds_at_export() {
         // Construction-time validation is NOT performed: the Circuit API trusts callers.
         // (Parser-time validation is enforced; this is the internal-construction contract.)
         let mut c = Circuit::with_cbits(1, 1);
@@ -1506,21 +1611,27 @@ t q[0];
         });
         assert_eq!(c.gates.len(), 1);
         assert!(c.has_measurement());
-        // But serialize → parse will fail to round-trip because the indices reference
-        // bits outside the declared `qreg q[1]` / `creg c[1]`.
-        let qasm = serialize(&c);
-        let err = parse(&qasm).unwrap_err();
+        assert!(
+            try_serialize(&c)
+                .unwrap_err()
+                .contains("gate 0: invalid circuit operand")
+        );
+        let err = parse("OPENQASM 2.0; qreg q[1]; creg c[1]; measure q[99] -> c[99];").unwrap_err();
         assert!(err.contains("out of range"));
     }
 
     #[test]
-    fn programmatic_reset_skips_size_check() {
+    fn programmatic_reset_checks_bounds_at_export() {
         let mut c = Circuit::new(1);
         c.apply(Gate::reset(42));
         assert_eq!(c.gates.len(), 1);
         assert!(c.has_measurement());
-        let qasm = serialize(&c);
-        let err = parse(&qasm).unwrap_err();
+        assert!(
+            try_serialize(&c)
+                .unwrap_err()
+                .contains("gate 0: invalid circuit operand")
+        );
+        let err = parse("OPENQASM 2.0; qreg q[1]; reset q[42];").unwrap_err();
         assert!(err.contains("out of range"));
     }
 
@@ -1628,7 +1739,7 @@ t q[0];
     fn reset_basic() {
         let qasm = "OPENQASM 2.0;\nqreg q[1];\nreset q[0];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 1);
+        assert_eq!(c.num_qubits(), 1);
         assert_eq!(c.gates.len(), 1);
         assert!(matches!(&c.gates[0], Gate::reset(0)));
         assert!(c.has_measurement());
@@ -1661,8 +1772,8 @@ t q[0];
         assert!(qasm.contains("measure q[0] -> c[0];"));
         assert!(qasm.contains("measure q[1] -> c[1];"));
         let c2 = parse(&qasm).unwrap();
-        assert_eq!(c2.num_qubits, 2);
-        assert_eq!(c2.num_cbits, 2);
+        assert_eq!(c2.num_qubits(), 2);
+        assert_eq!(c2.num_cbits(), 2);
         assert_eq!(c2.gates.len(), 4);
         assert!(matches!(&c2.gates[1], Gate::reset(1)));
         assert!(matches!(&c2.gates[2], Gate::measure { qubit: 0, cbit: 0 }));
@@ -1690,8 +1801,8 @@ measure q[0] -> c[0];
 measure q[1] -> c[1];
 ";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 2);
-        assert_eq!(c.num_cbits, 2);
+        assert_eq!(c.num_qubits(), 2);
+        assert_eq!(c.num_cbits(), 2);
         assert_eq!(c.gates.len(), 4);
         assert!(matches!(&c.gates[0], Gate::h(0)));
         assert!(matches!(
@@ -1724,8 +1835,8 @@ measure q[1] -> c[1];
                     measure b[0] -> y[0];\n\
                     measure b[1] -> y[2];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 3);
-        assert_eq!(c.num_cbits, 5);
+        assert_eq!(c.num_qubits(), 3);
+        assert_eq!(c.num_cbits(), 5);
         assert_eq!(c.gates.len(), 4);
         // x[0]→0, x[1]→1, y[0]→2, y[2]→4
         assert!(matches!(&c.gates[0], Gate::measure { qubit: 0, cbit: 0 }));
@@ -1743,7 +1854,7 @@ measure q[1] -> c[1];
                     measure q[1] -> second[1];\n\
                     measure q[2] -> third[0];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_cbits, 4);
+        assert_eq!(c.num_cbits(), 4);
         // first[0]→0, second[0]→1, second[1]→2, third[0]→3
         assert!(matches!(&c.gates[0], Gate::measure { qubit: 0, cbit: 0 }));
         assert!(matches!(&c.gates[1], Gate::measure { qubit: 1, cbit: 1 }));
@@ -1772,45 +1883,43 @@ measure q[1] -> c[1];
     }
 
     #[test]
-    fn multi_creg_roundtrip_collapses_to_single_creg() {
-        // Serializer emits a single `creg c[N]` with N = total cbits. A parse → serialize
-        // cycle on a circuit with separately-named cregs reads them as a single contiguous
-        // register; the cbit indices in the gates stay the same.
+    fn multi_creg_roundtrip_preserves_names_unless_explicitly_flattened() {
         let qasm = "OPENQASM 2.0;\nqreg q[2];\ncreg x[1];\ncreg y[2];\n\
                     measure q[0] -> x[0];\n\
                     measure q[1] -> y[1];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_cbits, 3);
+        assert_eq!(c.num_cbits(), 3);
         assert!(matches!(&c.gates[0], Gate::measure { qubit: 0, cbit: 0 }));
         // y[1] → cbit offset 1 + 1 = 2
         assert!(matches!(&c.gates[1], Gate::measure { qubit: 1, cbit: 2 }));
 
-        let qasm2 = serialize(&c);
+        let named = serialize(&c);
+        assert!(named.contains("measure q[0] -> x[0];"));
+        assert!(named.contains("measure q[1] -> y[1];"));
+        assert_eq!(
+            parse(&named).unwrap().register_layout(),
+            c.register_layout()
+        );
+        let qasm2 = serialize_flattened(&c);
         assert!(qasm2.contains("creg c[3];"));
         assert!(qasm2.contains("measure q[0] -> c[0];"));
         assert!(qasm2.contains("measure q[1] -> c[2];"));
 
         let c2 = parse(&qasm2).unwrap();
-        assert_eq!(c2.num_qubits, c.num_qubits);
-        assert_eq!(c2.num_cbits, c.num_cbits);
+        assert_eq!(c2.num_qubits(), c.num_qubits());
+        assert_eq!(c2.num_cbits(), c.num_cbits());
         assert_eq!(c2.gates.len(), c.gates.len());
         assert!(matches!(&c2.gates[0], Gate::measure { qubit: 0, cbit: 0 }));
         assert!(matches!(&c2.gates[1], Gate::measure { qubit: 1, cbit: 2 }));
     }
 
     #[test]
-    fn multi_creg_same_name_qreg_distinct() {
-        // A qreg and a creg may share a name (different namespaces); parser must pick
-        // the right one for each side of a measure.
-        let qasm = "OPENQASM 2.0;\nqreg c[2];\ncreg c[2];\n\
-                    measure c[0] -> c[1];\n";
-        let parsed = parse(qasm).unwrap();
-        assert_eq!(parsed.num_qubits, 2);
-        assert_eq!(parsed.num_cbits, 2);
-        assert!(matches!(
-            &parsed.gates[0],
-            Gate::measure { qubit: 0, cbit: 1 }
-        ));
+    fn reject_conflicting_quantum_and_classical_names() {
+        for decls in ["qreg c[2]; creg c[2];", "creg c[2]; qreg c[2];"] {
+            let src = format!("OPENQASM 2.0; {decls} measure c[0] -> c[1];");
+            assert!(parse(&src).is_err());
+            assert!(parse_program(&src).is_err());
+        }
     }
 
     // --- broadcast (whole-register) measure and reset (OpenQASM 2.0 §3.4) ---
@@ -1820,8 +1929,8 @@ measure q[1] -> c[1];
         // `measure q -> c;` expands to one measure per qubit in same-size registers.
         let qasm = "OPENQASM 2.0;\nqreg q[3];\ncreg c[3];\nmeasure q -> c;\n";
         let parsed = parse(qasm).unwrap();
-        assert_eq!(parsed.num_qubits, 3);
-        assert_eq!(parsed.num_cbits, 3);
+        assert_eq!(parsed.num_qubits(), 3);
+        assert_eq!(parsed.num_cbits(), 3);
         assert_eq!(parsed.gates.len(), 3);
         assert!(matches!(
             &parsed.gates[0],
@@ -1934,7 +2043,7 @@ measure q[1] -> c[1];
     fn two_registers() {
         let qasm = "OPENQASM 2.0;\nqreg a[2];\nqreg b[3];\nh a[0];\nh a[1];\nt b[0];\nt b[2];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 5);
+        assert_eq!(c.num_qubits(), 5);
         assert_eq!(c.gates.len(), 4);
         // a[0] -> 0, a[1] -> 1, b[0] -> 2, b[2] -> 4
         assert!(matches!(&c.gates[0], Gate::h(0)));
@@ -1947,7 +2056,7 @@ measure q[1] -> c[1];
     fn multi_register_cnot() {
         let qasm = "OPENQASM 2.0;\nqreg a[1];\nqreg b[1];\ncx a[0],b[0];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 2);
+        assert_eq!(c.num_qubits(), 2);
         assert!(matches!(
             &c.gates[0],
             Gate::cnot {
@@ -1984,7 +2093,7 @@ measure q[1] -> c[1];
         let qasm = "OPENQASM 2.0;\nqreg x[3];\nqreg y[2];\nqreg z[1];\n\
                      h x[0];\nh x[2];\nh y[0];\nh y[1];\nh z[0];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 6);
+        assert_eq!(c.num_qubits(), 6);
         assert_eq!(c.gates.len(), 5);
         // x[0]->0, x[2]->2, y[0]->3, y[1]->4, z[0]->5
         assert!(matches!(&c.gates[0], Gate::h(0)));
@@ -1998,7 +2107,7 @@ measure q[1] -> c[1];
     fn multi_register_ccx() {
         let qasm = "OPENQASM 2.0;\nqreg a[1];\nqreg b[1];\nqreg c[1];\nccx a[0],b[0],c[0];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 3);
+        assert_eq!(c.num_qubits(), 3);
         assert!(matches!(
             &c.gates[0],
             Gate::ccx {
@@ -2044,7 +2153,7 @@ measure q[1] -> c[1];
         let qasm = "OPENQASM 2.0;\nqreg a[1];\nqreg b[1];\nqreg c[1];\nccz a[0],b[0],c[0];\n";
         let c = parse(qasm).unwrap();
 
-        assert_eq!(c.num_qubits, 3);
+        assert_eq!(c.num_qubits(), 3);
         assert!(matches!(
             c.gates[0],
             Gate::ccz {
@@ -2109,7 +2218,7 @@ measure q[1] -> c[1];
     fn multi_register_cz() {
         let qasm = "OPENQASM 2.0;\nqreg a[1];\nqreg b[1];\ncz a[0],b[0];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 2);
+        assert_eq!(c.num_qubits(), 2);
         assert_eq!(c.gates.len(), 1);
         assert!(matches!(
             &c.gates[0],
@@ -2242,7 +2351,7 @@ measure q[1] -> c[1];
     fn multi_register_rz() {
         let qasm = "OPENQASM 2.0;\nqreg a[1];\nqreg b[2];\nrz(pi/4) b[1];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 3);
+        assert_eq!(c.num_qubits(), 3);
         // b[1] -> offset 1 + index 1 = 2
         if let Gate::rz(theta, 2) = &c.gates[0] {
             assert!((theta.to_f64_lossy().unwrap() - PI / 4.0).abs() < 1e-10);
@@ -2257,7 +2366,7 @@ measure q[1] -> c[1];
         let qasm = "OPENQASM 2.0;\nqreg r0[1];\nqreg r1[1];\nqreg r2[1];\nqreg r3[1];\n\
                      cx r0[0],r3[0];\nt r2[0];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 4);
+        assert_eq!(c.num_qubits(), 4);
         // r0[0]->0, r3[0]->3, r2[0]->2
         assert!(matches!(
             &c.gates[0],
@@ -2274,7 +2383,7 @@ measure q[1] -> c[1];
         let qasm = "OPENQASM 2.0;\nqreg a[1];\nqreg b[1];\n\
                      x a[0];\ns b[0];\nsdg a[0];\nz b[0];\ntdg a[0];\nt b[0];\n";
         let c = parse(qasm).unwrap();
-        assert_eq!(c.num_qubits, 2);
+        assert_eq!(c.num_qubits(), 2);
         assert!(matches!(&c.gates[0], Gate::x(0)));
         assert!(matches!(&c.gates[1], Gate::s(1)));
         assert!(matches!(&c.gates[2], Gate::sdg(0)));

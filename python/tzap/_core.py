@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from . import _native
 
@@ -112,6 +113,8 @@ def optimize_qasm(
     calls before optimization. Calibration and timing boundaries stay in
     the source. Synthesis bounds apply per execution of a gate.
 
+    OpenQASM 2 output preserves register names, sizes, declaration order,
+    and measurement destinations. Broadcasts can become indexed operations.
     OpenQASM 2 programs preserve guards, barriers, and opaque calls.
     Adjacent unitary operations with identical guards can optimize together.
     Flat OpenQASM 2 output uses original ``qelib1.inc`` names. P and CP are
@@ -123,7 +126,7 @@ def optimize_qasm(
 
     pass_list: Sequence[str] | None
     pass_list = None if passes is None else tuple(passes)
-    optimized, raw_report = _native._optimize_qasm(
+    return _optimize_with_report(
         qasm,
         level=level,
         passes=pass_list,
@@ -143,6 +146,10 @@ def optimize_qasm(
         superopt_murm_entries=superopt_murm_entries,
         superopt_gates=superopt_gates,
     )
+
+
+def _optimize_with_report(qasm: str, **options: Any) -> OptimizationResult:
+    optimized, raw_report = _native._optimize_qasm(qasm, **options)
     if raw_report[4]:
         numerical = NumericalReport(
             *raw_report[3], synthesis_error_scope="accepted_angle_per_gate_execution"

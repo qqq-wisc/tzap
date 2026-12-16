@@ -11,6 +11,7 @@ __all__ = [
     "_optimize_qasm",
     "_qasm_note",
     "_sdk_qasm",
+    "_write_output",
 ]
 
 def _optimize_qasm(
@@ -33,6 +34,7 @@ def _optimize_qasm(
     superopt_window_gates: int | None = None,
     superopt_murm_entries: int | None = None,
     superopt_gates: str = "auto",
+    protected_output: str | None = None,
 ) -> tuple[
     str,
     tuple[
@@ -45,3 +47,4 @@ def _optimize_qasm(
 ]: ...
 def _qasm_note(qasm: str) -> str | None: ...
 def _sdk_qasm(qasm: str) -> str: ...
+def _write_output(path: str, text: str) -> None: ...

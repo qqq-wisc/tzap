@@ -655,3 +655,128 @@ def test_native_standard_gate_transport_preserves_unitary(operation):
         actual = qml.matrix(lowered, wire_order=[0, 1, 2])
         overlap = np.vdot(expected, actual)
         assert np.allclose(actual, expected * overlap / abs(overlap), atol=1e-4)
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("device_wires", [None, ["extra", "c", "b", "a"]])
+def test_implicit_probabilities_preserve_wire_order(strict, device_wires):
+    @qml.qnode(qml.device("default.qubit", wires=device_wires))
+    def circuit():
+        qml.CSWAP(["a", "b", "c"])
+        qml.X("a")
+        return qml.probs()
+
+    result = optimize(circuit, level="O1", to_clifford_t=strict)
+    np.testing.assert_allclose(result(), circuit(), atol=1e-12)
+
+
+@pytest.mark.parametrize("device_wires", [None, 3])
+@pytest.mark.parametrize("all_cancel", [False, True])
+def test_implicit_measurements_keep_cancelled_wires(device_wires, all_cancel):
+    @qml.qnode(qml.device("default.qubit", wires=device_wires))
+    def circuit():
+        qml.X(0)
+        qml.X(0)
+        qml.X(1)
+        if all_cancel:
+            qml.X(1)
+        return qml.probs(), qml.state()
+
+    transformed = optimize(circuit, level="O1", to_clifford_t=True)
+    for actual, expected in zip(transformed(), circuit()):
+        np.testing.assert_allclose(actual, expected, atol=1e-12)
+
+
+@pytest.mark.parametrize("level", ["O1", "O3"])
+def test_noncomputational_readout_cannot_let_z_phases_cancel(level):
+    ftqc = pytest.importorskip("pennylane.ftqc")
+    with qml.tape.QuantumTape() as tape:
+        qml.Hadamard(0)
+        qml.Z(0)
+        m = ftqc.measure_x(0)
+        qml.Z(0)
+        qml.expval(m)
+
+    with pytest.raises(PennyLaneError, match="computational-basis"):
+        optimize(tape, level=level)
+
+    # With the readout explicitly diagonalized, the result must stay one.
+    (diagonal,), _ = ftqc.diagonalize_mcms(tape)
+    out, _ = transform_tape(diagonal, level=level)
+    (result,) = qml.execute([out], qml.device("default.qubit"))
+    assert result == pytest.approx(1.0)
+
+
+def test_gate_subclasses_cannot_inherit_a_standard_gate_translation():
+    class DoubleRX(qml.RX):
+        @staticmethod
+        def compute_matrix(theta):
+            return qml.RX.compute_matrix(2 * theta)
+
+    class CustomS(qml.S):
+        @staticmethod
+        def compute_matrix():
+            return qml.X.compute_matrix()
+
+    for op in [DoubleRX(1.0, 0), qml.adjoint(CustomS(0))]:
+        with pytest.raises(PennyLaneError, match="does not support"):
+            optimize(qml.tape.QuantumScript([op]), level="O1")
+
+
+@pytest.mark.parametrize("angle", [np.array([0.45]), np.complex128(0.1j)])
+def test_scalar_conversion_cannot_drop_a_batch_dimension_or_imaginary_part(angle):
+    tape = qml.tape.QuantumScript([qml.RX(angle, 0)], [qml.probs(wires=0)])
+    with pytest.raises(PennyLaneError, match="real scalars"):
+        optimize(tape, level="O1")
+
+
+@pytest.mark.parametrize("label", [("a",), ("a", "b"), frozenset({"a"})])
+def test_iterable_label_is_one_wire(label):
+    tape = qml.tape.QuantumScript([qml.X(wires=[label])], [qml.probs(wires=[label])])
+    out, _ = transform_tape(tape, level="O1")
+    assert out.wires == tape.wires
+    before, after = qml.execute([tape, out], qml.device("default.qubit"))
+    np.testing.assert_allclose(after, before)
+
+
+@pytest.mark.parametrize("keep_a", [True, False])
+def test_optimized_helper_preserves_implicit_caller_readout(keep_a):
+    def helper():
+        qml.H("a")
+        qml.H("a")
+        qml.X("b")
+        if keep_a:
+            qml.Z("a")
+
+    def evaluate(fn):
+        @qml.qnode(qml.device("default.qubit"))
+        def circuit():
+            fn()
+            return qml.probs()
+
+        return circuit()
+
+    np.testing.assert_allclose(evaluate(optimize(helper, level="O1")), evaluate(helper))
+
+
+def test_trainable_float_selected_for_parameter_shift_is_rejected():
+    tape = qml.tape.QuantumScript(
+        [qml.H(0), qml.RZ(0.25, 0), qml.X(0), qml.RZ(0.5, 0), qml.H(0)],
+        [qml.expval(qml.Z(0))],
+        trainable_params=[0],
+    )
+    with pytest.raises(PennyLaneError, match="non-trainable"):
+        optimize(tape, level="O1")
+    tape.trainable_params = []
+    out, _ = transform_tape(tape, level="O1")
+    assert out.trainable_params == []
+
+
+def test_trainable_phase_and_observable_indices_survive_cancellation():
+    tape = qml.tape.QuantumScript(
+        [qml.RZ(0.25, 0), qml.RZ(-0.25, 0), qml.GlobalPhase(0.2)],
+        [qml.expval(qml.s_prod(0.3, qml.Z(0)))],
+        trainable_params=[2, 3],
+    )
+    out, _ = transform_tape(tape, level="O1")
+    assert out.get_parameters() == [0.2, 0.3]

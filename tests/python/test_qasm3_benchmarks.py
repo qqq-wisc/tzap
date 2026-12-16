@@ -43,17 +43,6 @@ WIRE = re.compile(r"q\[(\d+)\]")
 
 def _runs(source):
     gates = []
-    # Check the known, equivalent controlled-phase definitions and aliases.
-    for a, b in (("a", "b"), ("_gate_q_0", "_gate_q_1")):
-        body = f"""gate cu1(p0) {a}, {b} {{
-  p(0.5*p0) {a};
-  cx {a}, {b};
-  p((-0.5)*p0) {b};
-  cx {a}, {b};
-  p(0.5*p0) {b};
-}}"""
-        source = source.replace(body, "gate cu1(lambda) a,b { cp(lambda) a,b; }")
-    source = source.replace("cu1(pi/2) q[", "cp(((1.0/2.0)*pi)) q[")
     for line in source.splitlines():
         line = line.strip().replace(", ", ",")
         if not line.strip():
@@ -269,10 +258,10 @@ ry(270549120.0) q[18];
 ry(-270549120.0) q[18];
 """
     )
-    with pytest.warns(UserWarning, match="cu1"):
-        result = _check(source)
-    # Four CX operations and the internal controlled phase.
-    assert result.report.input.two_qubit == 5
+    result = _check(source)
+    # Four CX operations. The local cu1 definition remains in the source.
+    assert result.report.input.two_qubit == 4
+    assert "cu1(pi/2) q[19], q[18];" in result.qasm
     assert "U(" not in result.qasm and "id q" not in result.qasm
 
 

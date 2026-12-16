@@ -122,6 +122,16 @@ impl<R: Read> Read for ChecksummedReader<R> {
 /// continues on to read the MURM body) and `disk_cache_exists` (which only
 /// needs to know the header matches).
 fn read_cache_header(input: &mut impl Read, config: MurmConfig) -> io::Result<()> {
+    if cache_config(input)? != config {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cache config mismatch",
+        ));
+    }
+    Ok(())
+}
+
+fn cache_config(input: &mut impl Read) -> io::Result<MurmConfig> {
     let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidData, msg.to_owned());
 
     let mut magic = [0u8; 4];
@@ -151,15 +161,24 @@ fn read_cache_header(input: &mut impl Read, config: MurmConfig) -> io::Result<()
     input.read_exact(&mut entries_buf)?;
     let mut basis_buf = [0u8; 4];
     input.read_exact(&mut basis_buf)?;
-    let stored_entries = u64::from_le_bytes(entries_buf);
-    if usize::try_from(u32::from_le_bytes(qubits_buf)).ok() != Some(config.max_qubits)
-        || usize::try_from(u32::from_le_bytes(gates_buf)).ok() != Some(config.max_gates)
-        || u64::try_from(config.max_entries_per_qubit).ok() != Some(stored_entries)
-        || u32::from_le_bytes(basis_buf) != config.basis.bits()
-    {
-        return Err(invalid("cache config mismatch"));
+    let basis = GateSet::from_bits_const(u32::from_le_bytes(basis_buf));
+    if !basis.is_subset(SUPPORTED_GATE_SET) {
+        return Err(invalid("unsupported cache basis"));
     }
-    Ok(())
+    Ok(MurmConfig {
+        max_qubits: u32::from_le_bytes(qubits_buf) as usize,
+        max_gates: u32::from_le_bytes(gates_buf) as usize,
+        max_entries_per_qubit: usize::try_from(u64::from_le_bytes(entries_buf))
+            .map_err(|_| invalid("invalid cache size"))?,
+        basis,
+    })
+}
+
+/// A .bin extension alone is not evidence that tzap owns a file.
+pub(super) fn is_cache_file(path: &std::path::Path) -> bool {
+    std::fs::File::open(path)
+        .and_then(|mut file| cache_config(&mut file))
+        .is_ok_and(|config| path.file_name() == Some(cache_file_name(config).as_ref()))
 }
 
 /// A gate the MURM enumerates over support-local qubits.
@@ -804,7 +823,7 @@ pub(super) fn cache_dir() -> Option<std::path::PathBuf> {
 /// different bounds produce different MURMs; the format version and crate
 /// version are in the name too so a bump of either can't collide with (and
 /// doesn't need to explicitly invalidate) old files — they're simply never
-/// looked up again and can be cleaned up with `tzap --clear-cache`.
+/// looked up again. Only the current format is eligible for automated cleanup.
 fn cache_file_name(config: MurmConfig) -> String {
     format!(
         "q{}_g{}_e{}_b{:04x}.v{CACHE_FORMAT_VERSION}.tzap{CACHE_CRATE_VERSION}.bin",

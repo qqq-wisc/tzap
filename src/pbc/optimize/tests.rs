@@ -99,6 +99,15 @@ fn design_note_mcr_example_reduces_six_to_two() {
     let mut c = rotations(2, &layers);
     let stats = optimize(&mut c, mcr());
     assert_eq!((stats.t_before, stats.t_after, stats.swaps), (6, 2, 1));
+    let mut c = rotations(2, &layers);
+    let unlimited = optimize(
+        &mut c,
+        OptimizeOptions {
+            candidates: usize::MAX,
+            ..mcr()
+        },
+    );
+    assert_eq!(unlimited, stats);
     // Without swaps, ordinary merging cannot cross the XX/YY block.
     let mut c = rotations(2, &layers);
     let no_swaps = OptimizeOptions { window: 0, ..mcr() };
@@ -170,10 +179,10 @@ fn failure_leaves_the_circuit_unchanged() {
 #[test]
 fn measurements_are_barriers_and_channels_are_preserved() {
     use crate::semantics::channel::{ChannelLimits, pbc_channel};
-    let input = Circuit {
-        num_qubits: 2,
-        num_cbits: 1,
-        gates: vec![
+    let input = Circuit::from_gates(
+        2,
+        1,
+        vec![
             Gate::t(0),
             Gate::h(1),
             Gate::t(1),
@@ -183,7 +192,8 @@ fn measurements_are_barriers_and_channels_are_preserved() {
             Gate::t(1),
             Gate::t(0),
         ],
-    };
+    )
+    .unwrap();
     let mut c = to_pbc(&input, None).unwrap();
     let limits = ChannelLimits::default();
     let before = pbc_channel(&c, &[false], limits).unwrap();
@@ -291,11 +301,7 @@ fn seeded_fuzz_on_converted_circuits() {
     for case in 0..64u64 {
         let mut rng = StdRng::seed_from_u64(0x4d43_5300 + case);
         let n = 1 + (case % 3) as usize;
-        let mut input = Circuit {
-            num_qubits: n,
-            num_cbits: 0,
-            gates: vec![],
-        };
+        let mut input = Circuit::with_cbits(n, 0);
         for _ in 0..rng.gen_range(4..=30) {
             let q = rng.gen_range(0..n as u32);
             let r = (q + 1) % n as u32;
@@ -629,11 +635,7 @@ fn axis_weight_summaries_match_materialization() {
     for case in 0..48u64 {
         let mut rng = StdRng::seed_from_u64(0x4157_0000 + case);
         let n = 2 + (case % 3) as usize;
-        let mut input = Circuit {
-            num_qubits: n,
-            num_cbits: n,
-            gates: vec![],
-        };
+        let mut input = Circuit::with_cbits(n, n);
         for _ in 0..rng.gen_range(6..=30) {
             let q = rng.gen_range(0..n as u32);
             let r = (q + 1) % n as u32;
@@ -801,4 +803,53 @@ fn litinski_can_keep_cliffords_in_place() {
     // The two Z0 T rotations combined into an S that stayed in the circuit.
     assert_eq!(stats.axes_after.clifford.count, 2);
     assert_eq!(stats.t_after, 1);
+}
+
+#[test]
+fn conditional_t_rotations_count_towards_depth_and_rotation_totals() {
+    for strategy in [Strategy::Merge, Strategy::Litinski] {
+        let mut c = PbcCircuit::new(2, 1);
+        let z = c.z(0).unwrap();
+        let x = c.x(1).unwrap();
+        let id = c.measure(z, Some(0)).unwrap();
+        for k in [1, 2] {
+            c.conditional_rotate(x, PauliAngle::new(k), id).unwrap();
+        }
+        let stats = c
+            .optimize_rotations(OptimizeOptions {
+                strategy,
+                measure_depth: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!((stats.rotations_before, stats.rotations_after), (2, 2));
+        assert_eq!((stats.t_before, stats.t_after), (1, 1));
+        assert_eq!((stats.t_depth_before, stats.t_depth_after), (1, 1));
+    }
+}
+
+#[test]
+fn zero_rounds_leave_trivial_rotations_and_signs_unchanged() {
+    for strategy in [Strategy::Merge, Strategy::Litinski] {
+        let mut c = PbcCircuit::new(1, 0);
+        let x = c.x(0).unwrap();
+        c.rotate(x.negated(), PauliAngle::new(1)).unwrap();
+        c.rotate(x, PauliAngle::new(0)).unwrap();
+        c.rotate(c.identity(), PauliAngle::new(1)).unwrap();
+        let before = c.to_text().unwrap();
+        let stats = c
+            .optimize_rotations(OptimizeOptions {
+                strategy,
+                rounds: 0,
+                measure_depth: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(c.to_text().unwrap(), before);
+        assert_eq!((stats.rotations_before, stats.rotations_after), (3, 3));
+        assert_eq!((stats.t_before, stats.t_after), (2, 2));
+        assert_eq!(stats.axes_before, stats.axes_after);
+        assert_eq!(stats.weight_before, stats.weight_after);
+        assert_eq!(stats.t_depth_before, stats.t_depth_after);
+    }
 }

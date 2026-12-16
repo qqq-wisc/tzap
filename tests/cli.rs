@@ -231,8 +231,8 @@ fn pauli_folding_is_selectable_and_handles_native_cross_axis_rotations() {
             assert_eq!(actual.gates(), expected);
             let original = tzap::circuit::Circuit::from_qasm(&source).unwrap();
             assert_eq!(
-                (actual.num_qubits, actual.num_cbits),
-                (original.num_qubits, original.num_cbits)
+                (actual.num_qubits(), actual.num_cbits()),
+                (original.num_qubits(), original.num_cbits())
             );
         }
     }
@@ -1257,12 +1257,17 @@ fn o3_reports_native_and_post_rz_fixpoints() {
 }
 
 #[test]
-fn optimization_levels_conflict_with_passes_and_fixpoint() {
+fn optimization_levels_conflict_with_passes_and_only_o2_caps_rounds() {
     for level in ["-O1", "-O2", "-O3"] {
         for conflicting in [
             ["--passes", "CancelGates"].as_slice(),
             ["--fixpoint"].as_slice(),
         ] {
+            if level != "-O2" && conflicting == ["--fixpoint"] {
+                let report = tzap_report(&[TEST_QASM, level, "--fixpoint"]);
+                assert!(report.get("fixpoints").arr()[0].get("converged").as_bool());
+                continue;
+            }
             let mut args = vec![TEST_QASM, level];
             args.extend_from_slice(conflicting);
             let out = tzap_run(&args);
@@ -1272,7 +1277,7 @@ fn optimization_levels_conflict_with_passes_and_fixpoint() {
             );
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(
-                stderr.contains("cannot be combined with --passes or --fixpoint"),
+                stderr.contains(level) && stderr.contains(conflicting[0]),
                 "got: {stderr}"
             );
         }

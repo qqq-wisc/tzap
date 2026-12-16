@@ -50,6 +50,20 @@ mod tests {
     use crate::circuit::{Circuit, Gate};
     use crate::unitary::circuits_equiv;
 
+    #[test]
+    fn dense_variables_are_reused_after_barriers() {
+        let mut c = crate::qasm::parse("qreg q[2048]; y q;").unwrap();
+        assert_eq!(bitvec_dimensions(&c), (2048, 32));
+        assert_eq!(phase_fold_dense(&c).gates(), c.gates());
+        c.apply(Gate::h(0));
+        c.apply(Gate::t(0));
+        c.apply(Gate::y(1));
+        c.apply(Gate::h(0));
+        c.apply(Gate::tdg(0));
+        assert_eq!(bitvec_dimensions(&c), (2049, 33));
+        assert_eq!(phase_fold_dense(&c).gates(), c.gates());
+    }
+
     fn paper_style_fixture() -> Circuit {
         let mut circuit = Circuit::new(3);
         circuit.apply(Gate::t(0));
@@ -85,8 +99,8 @@ mod tests {
         circuit.apply(Gate::measure { qubit: 0, cbit: 2 });
         circuit.apply(Gate::tdg(0));
         for output in [phase_fold_sparse(&circuit), phase_fold_dense(&circuit)] {
-            assert_eq!(output.num_qubits, 2);
-            assert_eq!(output.num_cbits, 3);
+            assert_eq!(output.num_qubits(), 2);
+            assert_eq!(output.num_cbits(), 3);
         }
     }
 

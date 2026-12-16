@@ -81,11 +81,17 @@ optimized_tape = optimized_tapes[0]
 
 The input circuit must use the gates listed under
 [Circuit support](../README.md#circuit-support). Decompose other PennyLane
-operations into that basis before applying tzap.
+operations into that basis before applying tzap. This includes custom
+subclasses that may override a standard gate's matrix.
 
-`RZ` angles must be concrete, finite, real scalars. Trainable or traced angles
+Rotation angles must be concrete, finite, real scalars. A length-one array
+is a broadcast batch and is rejected to preserve result shapes. Trainable or traced angles
 are rejected because discrete circuit rewriting cannot safely preserve their
-autodiff behavior.
+autodiff behavior. This includes plain floats listed in a tape's
+`trainable_params`. Reading that property on a fresh tape can select all
+parameters. Set the selection explicitly if the rotations are constants.
+The transform remaps selected global phase and measurement parameters to
+their new indices.
 
 For example, put trainable rotations outside the tzap-transformed portion of a
 hybrid circuit, or apply tzap only after binding all rotation values.
@@ -98,7 +104,17 @@ The transform preserves:
 - shots and shot vectors;
 - terminal measurements and observables;
 - existing `GlobalPhase` operations, copied unchanged (see below);
-- unconditioned mid-circuit measurements and reset.
+- unconditioned computational-basis mid-circuit measurements and reset.
+
+For other readout bases, apply PennyLane's `qml.ftqc.diagonalize_mcms`
+before optimization. A Z rotation can commute through a Z measurement
+and still change the outcome of an X measurement.
+
+For measurements such as `qml.probs()` that implicitly use all wires,
+the transform preserves the original wire order and width. This also
+applies to quantum functions that leave measurement to the caller. If rewriting
+changes the wires' first appearances, a zero-valued `GlobalPhase` records
+their original order. Fixed-width devices still include their idle wires.
 
 Postselection and classical feed-forward are rejected as unsupported dynamic
 circuits.

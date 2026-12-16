@@ -99,7 +99,7 @@ fn source_context_controls_whether_gates_can_be_reemitted() {
     let header = "OPENQASM 3.1; include \"stdgates.inc\"; ";
     for body in [
         "qubit q; const float a=pi/4; if (true) { float pi=0.0; h q; h q; rx(a) q; }",
-        "def f(qubit q) { h q; h q; } qubit r; duration t = durationof({ f(r); });",
+        "def f(qubit q) { h q; h q; } qubit r; duration span = durationof({ f(r); });",
     ] {
         let src = format!("{header}{body}");
         assert_eq!(parse(&src).unwrap().optimize(&cancel()).unwrap().qasm, src);

@@ -294,13 +294,13 @@ fn entangling_clifford_axes_fold_only_when_equal() {
                         kind.numeric_gate(0.25, q),
                     ],
                 );
-                let commutes = match (&clifford, kind, q) {
-                    (Gate::cnot { .. }, RotationKind::X, 1) => true,
-                    (Gate::cy { .. }, RotationKind::Y, 1) => true,
-                    (Gate::cz { .. }, RotationKind::Z | RotationKind::Phase, _) => true,
-                    (_, RotationKind::Z | RotationKind::Phase, 0) => true,
-                    _ => false,
-                };
+                let commutes = matches!(
+                    (&clifford, kind, q),
+                    (Gate::cnot { .. }, RotationKind::X, 1)
+                        | (Gate::cy { .. }, RotationKind::Y, 1)
+                        | (Gate::cz { .. }, RotationKind::Z | RotationKind::Phase, _)
+                        | (_, RotationKind::Z | RotationKind::Phase, 0)
+                );
                 let expected = if commutes {
                     vec![clifford.clone(), kind.numeric_gate(0.375, q)]
                 } else {
@@ -529,7 +529,7 @@ fn huge_tiny_and_near_clifford_angles_are_never_reduced_or_snapped() {
 // Images of every matrix unit, separated by the final classical store. This
 // independently checks channels, including measurements that overwrite bits.
 fn channel(c: &Circuit, initial_store: u64) -> Vec<BTreeMap<u64, Vec<Vec<C>>>> {
-    let d = 1 << c.num_qubits;
+    let d = 1 << c.num_qubits();
     let mut images = Vec::new();
     for i in 0..d {
         for j in 0..d {
@@ -541,7 +541,7 @@ fn channel(c: &Circuit, initial_store: u64) -> Vec<BTreeMap<u64, Vec<Vec<C>>>> {
                 for (store, rho) in branches {
                     match *gate {
                         Gate::measure { qubit, cbit } => {
-                            let mask = 1 << (c.num_qubits - 1 - qubit as usize);
+                            let mask = 1 << (c.num_qubits() - 1 - qubit as usize);
                             for outcome in 0..2 {
                                 let store = (store & !(1 << cbit)) | (outcome << cbit);
                                 let out = next
@@ -559,7 +559,7 @@ fn channel(c: &Circuit, initial_store: u64) -> Vec<BTreeMap<u64, Vec<Vec<C>>>> {
                             }
                         }
                         Gate::reset(q) => {
-                            let mask = 1 << (c.num_qubits - 1 - q as usize);
+                            let mask = 1 << (c.num_qubits() - 1 - q as usize);
                             let mut out = vec![vec![C::ZERO; d]; d];
                             for r in (0..d).filter(|r| r & mask == 0) {
                                 for col in (0..d).filter(|col| col & mask == 0) {

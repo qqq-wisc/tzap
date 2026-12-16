@@ -31,7 +31,13 @@ CCX, CCZ, CZ and Rz stay native by default. Use `--decompose-ccx` to lower CCX a
 1. [Frontend.rs](Frontend.rs) uses the same readers and source writer as the Rust CLI. The readers resolve imports, bind names and identify straight-line regions. They retain the classical statements and control flow. Resolved measurements can share a region with gates. A reset, barrier, classical computation or feedback decision separates regions. A guarded OpenQASM 2 measurement stays intact so that the guard is evaluated once. The source writer reapplies OpenQASM 2 guards to each emitted statement.
 2. The frontend sends each region to Lean once. It numbers qubits and writable classical bits separately. Aliases of the same bit use the same number. An unknown width or an index that may alias another index can prevent a rewrite. For example, a loop body that uses only `q[i]` can be optimized when the register width is known. The optimizer need not unroll the loop.
 3. [ProgramIO.lean](TzapLean/ProgramIO.lean) runs Lean passes. Native intervals contain H, X, Z, S, S†, T, T†, CX, CZ, CCX, CCZ, measurements and Rz with a rational multiple of π. Additional rotations about X, Y and Z can have real parameters. A standalone phase gate has the same channel as Rz. A controlled phase retains its control and relative phase.
-4. Lean checks the ordered list of measured qubits and destination bits before it returns a replacement. The source writer retains each measurement statement and checks that register broadcasts stay together. If the writer cannot express it in the current scope, it keeps the original region. The frontend reparses the result before the CLI writes the output. The displayed counts are static. A loop body contributes once.
+4. Lean checks the ordered list of measured qubits and destination bits before it returns a replacement. The source writer retains each measurement statement and checks that register broadcasts stay together. If the writer cannot express it in the current scope, it keeps the original region. The Rust frontend reparses the result before writing the output. The displayed counts are static. A loop body contributes once.
+
+Use `-o` to specify an output after `--passes` or `--superopt-gates`. For a
+regular file the frontend writes a temporary file in the destination directory
+and replaces the destination only after the write succeeds. It rejects paths
+that would overwrite an included library. In explicit pipelines, SuperOpt
+keeps earlier CZ and Toffoli decompositions in effect across fixpoint rounds.
 
 The frontend knows `qelib1.inc` and `stdgates.inc`. It searches the input directory and each directory added with `-I` or `--include-path`. Use trusted inputs because includes can read files outside those directories. A missing include is an error. The shared frontend applies the same rules for redefinitions and warnings as the Rust CLI.
 

@@ -121,7 +121,7 @@ impl Ui {
     /// Print a normal-verbosity message to stderr. Suppressed by `--quiet`.
     pub(crate) fn info(&self, text: &str) {
         if !self.quiet() {
-            eprintln!("{text}");
+            let _ = writeln!(io::stderr(), "{text}");
         }
     }
 
@@ -144,7 +144,7 @@ impl Ui {
     /// one complete plain-text line.
     pub(crate) fn start_inline(&self, text: &str) {
         if self.live {
-            eprint!("{text}");
+            let _ = write!(io::stderr(), "{text}");
             let _ = io::stderr().flush();
         }
     }
@@ -166,7 +166,8 @@ impl Ui {
             .and_then(|()| stdout.flush())
         {
             Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => std::process::exit(0),
+            // Other requested outputs (e.g. SVG) may still need writing.
+            Err(e) if e.kind() == io::ErrorKind::BrokenPipe => {}
             Err(e) => self.abort(&format!("Error writing to stdout: {e}")),
         }
     }
@@ -180,9 +181,9 @@ impl Ui {
     /// gap in the output.
     pub(crate) fn abort(&self, text: &str) -> ! {
         if self.live {
-            eprintln!();
+            let _ = writeln!(io::stderr());
         }
-        eprintln!("{text}");
+        let _ = writeln!(io::stderr(), "{text}");
         std::process::exit(1);
     }
 
@@ -192,9 +193,9 @@ impl Ui {
             return;
         }
         if self.live {
-            eprintln!("\r\x1b[2K{text}");
+            let _ = writeln!(io::stderr(), "\r\x1b[2K{text}");
         } else {
-            eprintln!("{text}");
+            let _ = writeln!(io::stderr(), "{text}");
         }
     }
 }

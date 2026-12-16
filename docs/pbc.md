@@ -72,7 +72,11 @@ registers 2
 
 Qubit IDs and register IDs start at zero. Multiple QASM `qreg`s or `creg`s are
 numbered consecutively in declaration order, so with `creg a[1]; creg b[2];`,
-`b[1]` becomes `c2`. The remaining lines contain `r` and `m` operations in
+`b[1]` becomes `c2`. The Rust method `PbcCircuit::register_layout()` and
+the CLI's `--json` fields `input.registers` and `output.registers` keep the
+mapping to the original names. PBC 0.1 text and drawings use numeric IDs.
+
+The remaining lines contain `r` and `m` operations in
 execution order, in any interleaving, followed by `f` (frame) records:
 
 ```text

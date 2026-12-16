@@ -49,8 +49,8 @@ impl Pass<Result<PbcCircuit, PbcError>> for ToPbc {
 /// Those Clifford rotations thus have weight at most `max(max_weight, 2)`:
 /// an entangling gate needs weight 2. With a bound below 3, CCX and CCZ are decomposed into Clifford+T first,
 /// since their own axes have weight 3. The bound also tracks each frame
-/// image's support as packed bits, costing O(Q/64) per gate and O(Q) per
-/// flush. `None` places every Clifford in the output frame.
+/// image's support as nonempty 64-qubit blocks. Updating an image visits
+/// only its operands' blocks. The initial identity takes linear space. `None` places every Clifford in the output frame.
 ///
 /// ```
 /// use tzap::circuit::{Circuit, Gate};
@@ -64,7 +64,7 @@ impl Pass<Result<PbcCircuit, PbcError>> for ToPbc {
 /// # Ok::<(), tzap::pbc::PbcError>(())
 /// ```
 pub fn to_pbc(circuit: &Circuit, max_weight: Option<NonZeroUsize>) -> Result<PbcCircuit, PbcError> {
-    u32::try_from(circuit.num_qubits).map_err(|_| PbcError::TooManyQubits)?;
+    u32::try_from(circuit.num_qubits()).map_err(|_| PbcError::TooManyQubits)?;
     // Lower Clifford gates and exact quarter-turn rotations, validating each
     // term against the caller's instruction index. Allocate only on demand.
     let mut lowered: Option<Circuit> = None;
@@ -82,7 +82,7 @@ pub fn to_pbc(circuit: &Circuit, max_weight: Option<NonZeroUsize>) -> Result<Pbc
             }
             Some(terms) => {
                 // A zero rotation lowers to nothing; still check its operands.
-                check_operands(gate, circuit.num_qubits).map_err(invalid)?;
+                check_operands(gate, circuit.num_qubits()).map_err(invalid)?;
                 for term in &terms {
                     validate(circuit, term).map_err(invalid)?;
                 }
@@ -191,7 +191,7 @@ fn quarter_turn(
 }
 
 fn validate_all(circuit: &Circuit) -> Result<(), PbcError> {
-    u32::try_from(circuit.num_qubits).map_err(|_| PbcError::TooManyQubits)?;
+    u32::try_from(circuit.num_qubits()).map_err(|_| PbcError::TooManyQubits)?;
     // Validate everything up front, so conversion itself cannot fail or panic.
     for (index, gate) in circuit.gates.iter().enumerate() {
         validate(circuit, gate).map_err(|cause| PbcError::InvalidInput {
@@ -204,8 +204,8 @@ fn validate_all(circuit: &Circuit) -> Result<(), PbcError> {
 
 fn convert(circuit: &Circuit, max_weight: Option<NonZeroUsize>) -> Result<PbcCircuit, PbcError> {
     validate_all(circuit)?;
-    let n = circuit.num_qubits;
-    let output = PbcCircuit::new(n, circuit.num_cbits);
+    let n = circuit.num_qubits();
+    let output = PbcCircuit::from_layout(circuit.shared_layout());
     let cap = max_weight.map(|max_weight| {
         let identity: Vec<(PauliRef, PauliRef)> = (0..n)
             .map(|q| (output.output_frame.x[q], output.output_frame.z[q]))
@@ -224,49 +224,63 @@ fn convert(circuit: &Circuit, max_weight: Option<NonZeroUsize>) -> Result<PbcCir
     Ok(converter.output)
 }
 
-/// Supports of the frame's images, as packed x/z planes (phases are not
-/// needed for weights). The image of X_q is at `2q`, of Z_q at `2q + 1`.
+// A sparse row of (word index, X bits, Z bits), sorted by word index.
+// The identity and all images on a single word need no heap allocation.
+type Word = (usize, u64, u64);
+type Row = smallvec::SmallVec<[Word; 1]>;
+
 struct Supports {
-    l: usize,
-    planes: Vec<u64>,
+    rows: Vec<Row>,
 }
 
 impl Supports {
     fn identity(n: usize) -> Self {
-        let l = n.div_ceil(64).max(1);
-        let mut planes = vec![0u64; 2 * n * 2 * l];
+        let mut rows = Vec::with_capacity(2 * n);
         for q in 0..n {
             let (word, bit) = (q / 64, 1u64 << (q % 64));
-            planes[2 * q * 2 * l + word] = bit; // X_q: x plane
-            planes[(2 * q + 1) * 2 * l + l + word] = bit; // Z_q: z plane
+            rows.push(smallvec::smallvec![(word, bit, 0)]);
+            rows.push(smallvec::smallvec![(word, 0, bit)]);
         }
-        Self { l, planes }
+        Self { rows }
     }
 
-    fn image(&self, index: usize) -> &[u64] {
-        &self.planes[index * 2 * self.l..(index + 1) * 2 * self.l]
+    // Merge up to three images for a Pauli product, ignoring signs.
+    // A cancelled word must disappear from the support.
+    fn product(&self, images: &[usize]) -> impl Iterator<Item = Word> + '_ {
+        let mut rows: smallvec::SmallVec<[&[Word]; 3]> =
+            images.iter().map(|&i| self.rows[i].as_slice()).collect();
+        std::iter::from_fn(move || {
+            loop {
+                let word = rows
+                    .iter()
+                    .filter_map(|row| row.first().map(|w| w.0))
+                    .min()?;
+                let (mut x, mut z) = (0, 0);
+                for row in &mut rows {
+                    if let Some(&(index, a, b)) = row.first()
+                        && index == word
+                    {
+                        x ^= a;
+                        z ^= b;
+                        *row = &row[1..];
+                    }
+                }
+                if x | z != 0 {
+                    return Some((word, x, z));
+                }
+            }
+        })
     }
 
-    /// `target ^= source`, image-wise: the support of a product of images.
     fn xor_into(&mut self, target: usize, source: usize) {
-        let stride = 2 * self.l;
-        for j in 0..stride {
-            let value = self.planes[source * stride + j];
-            self.planes[target * stride + j] ^= value;
-        }
+        self.rows[target] = self.product(&[target, source]).collect();
     }
 
     /// Mirror `CliffordFrame::append` on supports.
     fn apply(&mut self, gate: &Gate) {
         let (x, z) = (|q: Qubit| 2 * q as usize, |q: Qubit| 2 * q as usize + 1);
         match *gate {
-            Gate::h(q) => {
-                let stride = 2 * self.l;
-                let (a, b) = (x(q) * stride, z(q) * stride);
-                for j in 0..stride {
-                    self.planes.swap(a + j, b + j);
-                }
-            }
+            Gate::h(q) => self.rows.swap(x(q), z(q)),
             Gate::x(_) | Gate::z(_) => {} // signs only
             Gate::s(q) | Gate::sdg(q) => self.xor_into(x(q), z(q)),
             Gate::cnot { control, target } => {
@@ -283,17 +297,8 @@ impl Supports {
 
     /// Weight of the product of the given images.
     fn weight(&self, images: &[usize]) -> usize {
-        let l = self.l;
-        (0..l)
-            .map(|j| {
-                let (mut x, mut z) = (0u64, 0u64);
-                for &i in images {
-                    let w = self.image(i);
-                    x ^= w[j];
-                    z ^= w[l + j];
-                }
-                (x | z).count_ones() as usize
-            })
+        self.product(images)
+            .map(|(_, x, z)| (x | z).count_ones() as usize)
             .sum()
     }
 }
@@ -313,9 +318,9 @@ fn validate(circuit: &Circuit, gate: &Gate) -> Result<(), PbcError> {
     if !accepted(gate) {
         return Err(PbcError::UnsupportedGate(gate.kind()));
     }
-    check_operands(gate, circuit.num_qubits)?;
+    check_operands(gate, circuit.num_qubits())?;
     match *gate {
-        Gate::measure { cbit, .. } if cbit as usize >= circuit.num_cbits => {
+        Gate::measure { cbit, .. } if cbit as usize >= circuit.num_cbits() => {
             Err(PbcError::ClassicalBitOutOfRange(cbit))
         }
         _ => Ok(()),
@@ -382,7 +387,7 @@ impl Converter {
         let cap = self.cap.as_mut().expect("flush needs a weight bound");
         let gates = std::mem::take(&mut cap.pending);
         let identity = cap.identity.clone();
-        cap.supports = Supports::identity(self.output.num_qubits);
+        cap.supports = Supports::identity(self.output.num_qubits());
         let (x, z) = (
             |q: Qubit| identity[q as usize].0,
             |q: Qubit| identity[q as usize].1,

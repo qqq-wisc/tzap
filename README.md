@@ -104,6 +104,20 @@ $ tzap benchmarks/feynman/hwb12.qasm -o optimized.qasm
 tzap benchmarks/feynman/hwb12.qasm -O1 -o optimized.qasm
 ```
 
+For an explicit pipeline, pass the names as one comma-separated argument,
+for example `--passes CancelGates,PhaseFoldRand`. After a pass list or an
+explicit gate list such as `--superopt-gates h,cx,t`, use `-o` for the output
+file. Both CLIs reject duplicate output arguments and repeated
+`--superopt-gates` lists. With `--passes`, include decompositions in the list.
+Use `--fixpoint` with an explicit pipeline or `-O1`. The capped `-O2` level
+rejects it, and `-O3` and `-Osuper` already run to a fixpoint.
+
+For regular files, both CLIs write a temporary file in the destination
+directory and replace the destination only after the write succeeds. This
+requires write access to the directory. A symlink to an existing file keeps
+pointing to the replaced file. Other hard links keep the old contents.
+Pipes and devices receive output directly.
+
 **Optional decomposition**
 
 ```bash
@@ -125,6 +139,8 @@ To decompose only selected gates, use these flags.
 
 `--decompose-rotations` leaves runtime angles intact. Both rotation synthesis
 and `--to-clifford-t` use `--epsilon` per synthesized rotation (default `1e-10`).
+The selective flags leave CSWAP intact. OpenQASM 2 writes CSWAP as CX, CCX,
+CX, so use `--to-clifford-t` to exclude CCX from the final output.
 
 **PBC circuits**
 
@@ -134,11 +150,20 @@ Use `--to-pbc` to convert a circuit to PBC and optimize its Pauli rotations:
 tzap input.qasm --to-pbc -o output.pbc
 ```
 
+Choose a separate SVG path for `--visualize-pbc`. The drawing cannot
+overwrite the input or share a destination with the circuit or JSON report.
 See the [PBC guide](docs/pbc.md) for supported gates, options, and examples.
 
 ## Circuit support
 
-tzap supports OpenQASM 2 and 3.
+tzap supports OpenQASM 2 and 3. OpenQASM 2 output keeps register names,
+sizes, declaration order, and measurement destinations, including unused
+registers. The CLI's `--json` report maps each register to its wire numbers.
+See [named registers](docs/API.md#named-registers-and-construction) for the
+Rust API and explicit flattened export.
+
+Both frontends reject custom definitions of standard gates. Choose a
+distinct name for a custom operation, even when omitting the library include.
 
 ## Correctness
 

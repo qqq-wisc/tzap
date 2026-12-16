@@ -28,6 +28,22 @@ impl<'a> Iterator for SumTerms<'a> {
 impl ExactSizeIterator for SumTerms<'_> {}
 
 impl Angle {
+    /// Visit every runtime name, including names inside a signed sum.
+    pub(crate) fn symbols_satisfy(&self, bound: &impl Fn(&str) -> bool) -> bool {
+        if !self.has_symbols() {
+            return true;
+        }
+        match self.expression() {
+            ExpressionRef::Symbol(name) => bound(name),
+            ExpressionRef::Sum(mut terms) => terms.all(|(_, a)| a.symbols_satisfy(bound)),
+            ExpressionRef::Product { factors, .. } => {
+                factors.iter().all(|a| a.symbols_satisfy(bound))
+            }
+            ExpressionRef::Function(_, a) | ExpressionRef::Power(a, _) => a.symbols_satisfy(bound),
+            ExpressionRef::Rational(_) | ExpressionRef::Pi(_) => true,
+        }
+    }
+
     pub(crate) fn expression(&self) -> ExpressionRef<'_> {
         match &self.0 {
             Value::Rational { n, d } => {

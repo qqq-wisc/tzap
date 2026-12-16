@@ -289,7 +289,7 @@ fn gate_matrix(n: usize, gate: &Gate, index: usize) -> Result<Matrix, Error> {
 
 pub(crate) fn circuit_unitary(circuit: &Circuit, limits: Limits) -> Result<Matrix, Error> {
     let dim = dimensions(
-        circuit.num_qubits,
+        circuit.num_qubits(),
         SCRATCH_MATRICES,
         circuit.gates.len(),
         circuit.gates.len(),
@@ -297,7 +297,7 @@ pub(crate) fn circuit_unitary(circuit: &Circuit, limits: Limits) -> Result<Matri
     )?;
     let mut result = Matrix::identity(dim);
     for (i, gate) in circuit.gates.iter().enumerate() {
-        result = gate_matrix(circuit.num_qubits, gate, i)?.mul(&result);
+        result = gate_matrix(circuit.num_qubits(), gate, i)?.mul(&result);
     }
     Ok(result)
 }

@@ -106,13 +106,81 @@ fn builtins_only_and_native_redefinitions() {
         !out.contains("ry(") && !out.contains("foo(pi/2)") && out.contains("U(("),
         "{out}"
     );
-    let src = format!("{HEADER}gate h a {{ z a; }} qubit q; h q; h q; barrier q; h q;");
-    let run = Tzap::new(&["-", "-O3", "-q", "-o", "-"])
-        .stdin(&src)
+    for body in [
+        "gate h a { z a; }",
+        "gate U(a,b,c) q { }",
+        "gate CX a,b { x a; }",
+        "gate u1(a) q { x q; }",
+        "gate phase(a) q { x q; }",
+        "gate cu(a,b,c,d) q,r { x q; }",
+    ] {
+        for header in [HEADER, "OPENQASM 3.0;"] {
+            let src = format!("{header}\n{body} qubit q;");
+            let run = Tzap::new(&["-", "-q", "-o", "-"])
+                .stdin(&src)
+                .run()
+                .failed(&src);
+            assert!(run.stdout.is_empty());
+            assert!(run.stderr.contains("standard gate"), "{}", run.stderr);
+        }
+    }
+}
+
+#[test]
+fn nonstandard_shortcuts_respect_their_local_definitions() {
+    for (definition, call) in [
+        ("gate ccz a,b,c { x a; }", "ccz q[0],q[1],q[2];"),
+        ("gate cu1(t0) a,b { x a; }", "cu1(pi) q[0],q[1];"),
+        ("gate ccz a { x a; }", "ccz q[0];"),
+    ] {
+        let body = format!("{definition} qubit[3] q; {call}");
+        assert_eq!(run(&body, &["-O1"]), body);
+        let inline = run(&body, &["-O1", "--inline-custom-gates"]);
+        assert!(inline.ends_with("x q[0];"), "{inline}");
+        let strict = run(&body, &["-O1", "--to-clifford-t", "--keep-ccx"]);
+        assert!(
+            !strict.contains("gate ") && strict.ends_with("x q[0];"),
+            "{strict}"
+        );
+    }
+    let body =
+        "gate ccz a,b,c { x a; } qubit[3] q; ctrl(2) @ z q[0],q[1],q[2]; ccz q[0],q[1],q[2];";
+    let strict = run(body, &["-O1", "--to-clifford-t", "--keep-ccx"]);
+    assert!(
+        strict.ends_with("ctrl(2) @ z q[0],q[1],q[2];\nx q[0];"),
+        "{strict}"
+    );
+    // An opaque use must not fall back to the shortcut, even with --keep-ccx.
+    let source =
+        format!("{HEADER}gate ccz a,b,c {{ barrier a; x a; }} qubit[3] q; ccz q[0],q[1],q[2];");
+    let rejected = Tzap::new(&["-", "--to-clifford-t", "--keep-ccx", "-q", "-o", "-"])
+        .stdin(&source)
         .run()
-        .ok(&src);
-    assert!(run.stderr.contains("line 2") && run.stderr.contains("'h'"));
-    assert_eq!(run.stdout, format!("{HEADER} qubit q;  barrier q; h q;"));
+        .failed(&source);
+    assert!(rejected.stdout.is_empty() && rejected.stderr.contains("ccz"));
+}
+
+#[test]
+fn inlining_checks_binary64_after_scaling_in_nested_calls() {
+    for gates in [
+        "gate amp(a) b { rz(65536*(65536*(65536*(64*a)))) b; }",
+        "gate inner(a) b { rz(65536*(65536*(65536*a))) b; } gate amp(a) b { inner(64*a) b; }",
+    ] {
+        let body = format!("{gates} qubit q; h q; amp(0.1+0.2) q; amp(-0.3) q; h q;");
+        assert_eq!(run(&body, &["-O1", "--inline-custom-gates"]), body);
+        let source = format!("{HEADER}{body}");
+        let rejected = Tzap::new(&["-", "-O1", "--to-clifford-t", "-q", "-o", "-"])
+            .stdin(&source)
+            .run()
+            .failed(&source);
+        assert!(rejected.stdout.is_empty() && rejected.stderr.contains("amp"));
+    }
+    // Exact zero is just below zero in binary64. Wrapping first makes
+    // division by two observable.
+    let body = "gate half(a) b { rz(a/2) b; } qubit q; half(0.3-0.2-0.1) q;";
+    assert_eq!(run(body, &["-O1", "--inline-custom-gates"]), body);
+    let body = "gate twice(a) b { rz(a*2) b; } qubit q; twice(pi/4) q;";
+    assert!(run(body, &["-O1", "--inline-custom-gates"]).ends_with("s q;"));
 }
 
 #[test]
@@ -260,6 +328,63 @@ fn formal_angle_wrap_is_observable_under_division_and_control() {
 }
 
 #[test]
+fn global_names_respect_explicit_and_inserted_standard_imports() {
+    for declaration in [
+        "qubit x;",
+        "bit h;",
+        "const int cx = 1;",
+        "qubit q; let z = q;",
+        "input float[64] ry;",
+        "def phase(int n) {}",
+        "extern swap(int);",
+    ] {
+        for body in [
+            format!("include \"stdgates.inc\"; {declaration}"),
+            format!("{declaration} include \"stdgates.inc\";"),
+        ] {
+            let src = format!("OPENQASM 3.1;\n{body}");
+            let error = parse(&src).err().expect("conflicting global binding");
+            assert!(
+                error.contains("line 2") && error.contains("stdgates.inc"),
+                "{error}"
+            );
+        }
+        let src = format!("OPENQASM 3.1; {declaration} U(pi,0,pi) $0;");
+        parse(&src).unwrap();
+        let run = Tzap::new(&["-", "--to-clifford-t", "-q", "-o", "-"])
+            .stdin(&src)
+            .run()
+            .failed(&src);
+        assert!(
+            run.stdout.is_empty() && run.stderr.contains("stdgates.inc"),
+            "{}",
+            run.stderr
+        );
+    }
+    // Built-in U is always bound. Local names may still shadow global ones.
+    assert!(parse("OPENQASM 3.1; bit U;").is_err());
+    let locals = "def f(qubit x) { int U; reset x; } qubit q; if(true) { int s; t q; t q; }";
+    assert_eq!(run(locals, &["-O1"]), locals);
+}
+
+#[test]
+fn gate_declarations_are_global_even_in_opaque_scopes() {
+    for body in [
+        "box { gate x a { h a; } x $0; }",
+        "def f() { gate local a { h a; } }",
+        "gate f a { gate x b { h b; } x a; }",
+        "if (true) gate local a { h a; }",
+        "for int i in [0:1] { gate ccz a,b,c { ctrl(2) @ z a,b,c; } }",
+        "duration d = durationof({ gate x a { h a; } x $0; });",
+        "box { defcal x $0 { play(ch, wave); } }",
+    ] {
+        let source = format!("{HEADER}{body}");
+        let error = parse(&source).err().expect("nested gate declaration");
+        assert!(error.contains("global scope"), "{body}: {error}");
+    }
+}
+
+#[test]
 fn name_conflicts_are_checked_even_in_opaque_scopes() {
     for body in [
         "qubit x; gate h a { U(pi/2,0,pi) a; } h x;",
@@ -360,4 +485,100 @@ fn local_includes_are_rejected_even_in_opaque_scopes() {
             run.stderr
         );
     }
+}
+
+#[test]
+fn region_backend_cannot_capture_a_different_custom_definition() {
+    let foreign = format!("{HEADER}gate f a {{ x a; }} qubit q; f q;");
+    let alternate = parse(&foreign).unwrap();
+    let replacement = alternate.regions().next().unwrap();
+    for definition in ["", "gate f a { z a; }"] {
+        let source = format!("{HEADER}{definition} qubit q; x q;");
+        let program = parse(&source).unwrap();
+        let result = program.rewrite_regions(|c| {
+            assert_eq!(c.to_qasm(), replacement.to_qasm());
+            Ok(replacement.clone())
+        });
+        assert!(result.err().unwrap().contains("custom gate 'f'"));
+    }
+    assert!(alternate.rewrite_regions(|c| Ok(c.clone())).is_ok());
+}
+
+#[test]
+fn standalone_export_rejects_runtime_symbols_even_named_pi() {
+    for symbol in ["pi", "theta"] {
+        let source = format!(
+            "{HEADER}def f(float[64] {symbol}, qubit q) {{ rz({symbol}) q; }} qubit w; f(0.0,w);"
+        );
+        let program = parse(&source).unwrap();
+        let region = program.regions().next().unwrap();
+        assert!(
+            tzap::qasm::try_serialize(region)
+                .unwrap_err()
+                .contains("symbolic")
+        );
+    }
+}
+
+#[test]
+fn callbacks_cannot_emit_controlled_modular_angles_or_unbound_names() {
+    let src = format!("{HEADER}input angle[8] theta; qubit c; qubit q; h c; rz(theta) q;");
+    let program = parse(&src).unwrap();
+    let result = program.rewrite_regions(|region| {
+        let mut out = region.clone();
+        let a = region.gates()[1].angle().unwrap();
+        for theta in [a.clone(), a.checked_neg().unwrap()] {
+            out.apply(Gate::crz {
+                theta,
+                control: 0,
+                target: 1,
+            });
+        }
+        Ok(out)
+    });
+    assert!(result.err().unwrap().contains("controlled symbolic"));
+    let missing = tzap::angle::AngleContext::default()
+        .symbol("missing")
+        .unwrap();
+    for a in [missing.clone(), missing.checked_neg().unwrap()] {
+        let result = program.rewrite_regions(|region| {
+            let mut out = region.clone();
+            out.apply(Gate::rz(a.clone(), 1));
+            Ok(out)
+        });
+        assert!(result.err().unwrap().contains("unbound"));
+    }
+
+    let src = format!("{HEADER}input float[64] theta; qubit q; rz(theta) q;");
+    let result = parse(&src)
+        .unwrap()
+        .rewrite_regions(|region| {
+            let mut out = region.clone();
+            let a = region.gates()[0].angle().unwrap();
+            out.apply(Gate::rz(a.checked_neg().unwrap(), 0));
+            Ok(out)
+        })
+        .unwrap();
+    assert!(result.qasm.contains("rz(-theta)"), "{}", result.qasm);
+}
+
+#[test]
+fn strict_output_checks_operands_in_protected_scopes() {
+    let opts = tzap::optimize::Options {
+        to_clifford_t: true,
+        ..Default::default()
+    };
+    for call in ["x q[2];", "t missing;", "z c;", "cx q[0],a;", "cx q,r;"] {
+        for body in [
+            format!("box {{ {call} }}"),
+            format!("@preserve\n{call}"),
+            format!("@preserve\nif (true) {{ {call} }}"),
+        ] {
+            let src = format!("{HEADER}qubit[2] q; qubit[1] r; bit c; let a = q[0]; {body}");
+            assert!(parse(&src).unwrap().optimize(&opts).is_err(), "{src}");
+        }
+    }
+    let src = format!("{HEADER}qubit[2] q; box {{ let a = q[0]; cx a,q[1]; }}");
+    let output = parse(&src).unwrap().optimize(&opts).unwrap();
+    assert!(output.qasm.contains("cx a,q[1]"));
 }

@@ -116,7 +116,7 @@ fn try_fold(
     mut fresh: impl FnMut(usize) -> Option<Fingerprint>,
 ) -> Option<Circuit> {
     let mut region = 1;
-    let mut qubits = vec![Fingerprint::default(); circuit.num_qubits];
+    let mut qubits = vec![Fingerprint::default(); circuit.num_qubits()];
 
     let mut live: Vec<LivePhase> = Vec::new();
     let mut fingerprint_to_group: FxHashMap<u128, usize> = FxHashMap::default();
@@ -404,7 +404,7 @@ mod tests {
         let mut tag = 2u128;
         let output = fold_with_entropy(&input, &mut AngleContext::default(), |bytes| {
             batches += 1;
-            for sample in bytes.chunks_exact_mut(16) {
+            for sample in bytes.as_chunks_mut::<16>().0 {
                 // Differ only in the high half. Reusing a sample or dropping
                 // those bits would combine phases on independent wires.
                 sample.copy_from_slice(&tag.to_ne_bytes());
@@ -433,14 +433,14 @@ mod tests {
                     bytes[..8].fill(0);
                     return Err(());
                 }
-                for (i, sample) in bytes.chunks_exact_mut(16).enumerate() {
+                for (i, sample) in bytes.as_chunks_mut::<16>().0.iter_mut().enumerate() {
                     sample.copy_from_slice(&(2 * (i as u128 + 1)).to_ne_bytes());
                 }
                 Ok(())
             });
             assert_eq!(calls, fail_at);
-            assert_eq!(output.num_qubits, input.num_qubits);
-            assert_eq!(output.num_cbits, input.num_cbits);
+            assert_eq!(output.num_qubits(), input.num_qubits());
+            assert_eq!(output.num_cbits(), input.num_cbits());
             assert_eq!(output.gates, input.gates);
         }
     }
@@ -3160,7 +3160,7 @@ mod tests {
         c.apply(Gate::measure { qubit: 1, cbit: 1 });
         let opt = phase_fold_rand(&c);
         assert_eq!(opt.gates.len(), 4);
-        assert_eq!(opt.num_cbits, 2);
+        assert_eq!(opt.num_cbits(), 2);
         assert!(opt.has_measurement());
     }
 

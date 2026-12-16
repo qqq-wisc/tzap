@@ -46,6 +46,7 @@ pub(super) enum Kind<'a> {
     Alias(&'a str, &'a str),
     Constant(&'a str, &'a str, &'a str),
     Call(Call<'a>),
+    TimedCall(Call<'a>),
     Reset(Operand<'a>),
     Measure {
         q: Operand<'a>,
@@ -64,6 +65,8 @@ impl<'a> Kind<'a> {
     pub fn binding(&self) -> Option<&'a str> {
         match self {
             Self::Declare(d, _) => Some(d.name),
+            Self::Definition(def) => Some(def.name),
+            Self::NativeCcz => Some("ccz"),
             Self::Constant(name, ..)
             | Self::Alias(name, _)
             | Self::Subroutine(name, ..)
@@ -304,12 +307,13 @@ peg::parser! {
         rule call(d: usize) -> Kind<'input> =
             modifiers:modifier(d)* name:id() _ args:params(d)? _ timing:size(d)? _
             operands:list(<operand(d)>) _ ";" {
-                if timing.is_some() {Kind::OpaqueQuantum} else {
-                    Kind::Call(Call{modifiers,name,params:args.unwrap_or_default(),operands})
-                }
+                let call = Call{modifiers,name,params:args.unwrap_or_default(),operands};
+                if timing.is_some() {Kind::TimedCall(call)} else {Kind::Call(call)}
             }
             / modifiers:modifier(d)* kw("gphase") args:params(d)? _ timing:size(d)? _ ops:list(<operand(d)>)? _ ";" {
-                if timing.is_some() { Kind::OpaqueQuantum }
+                if timing.is_some() {
+                    Kind::TimedCall(Call{modifiers,name:"gphase",params:args.unwrap_or_default(),operands:ops.unwrap_or_default()})
+                }
                 else if modifiers.is_empty() {
                     match (args.as_deref(), ops) {
                         (Some([a]), None) => Kind::GlobalPhase(a),
@@ -338,14 +342,15 @@ peg::parser! {
                 (d == 0).then_some(Kind::Include(file)).ok_or("include at global scope")
             }
             / kw("gate") name:id() _ params:("(" _ p:list(<id()>)? _ ")" _ {p})?
-                qubits:list(<id()>) _ body:scope(d) {
-                if name=="ccz" && params.as_ref().is_none_or(Option::is_none) && is_ccz(&qubits,&body) {
+                qubits:list(<id()>) _ body:scope(d) {?
+                if d != 0 { return Err("gate declaration at global scope"); }
+                Ok(if name=="ccz" && params.as_ref().is_none_or(Option::is_none) && is_ccz(&qubits,&body) {
                     Kind::NativeCcz
-                } else {Kind::Definition(Definition{name,params:params.flatten().unwrap_or_default(),qubits,body})}
+                } else {Kind::Definition(Definition{name,params:params.flatten().unwrap_or_default(),qubits,body})})
             }
             / kw("box") size(d)? _ b:scope(d) {Kind::Boxed(b)}
             / kw("cal") cal_body(d) {Kind::OpaqueQuantum}
-            / calibration(d)
+            / c:calibration(d) {? (d == 0).then_some(c).ok_or("defcal at global scope") }
             / kw("const") ty:$(scalar(d)) _ name:id() _ "=" _ s:$(measure(d) / init(d,false)) _ ";" {Kind::Constant(name,ty,s)}
             / kw("let") name:id() _ "=" _ s:$(expr(d) (_ "++" _ expr(d))*) _ ";" {Kind::Alias(name,s)}
             / a:register(d) _ ";" {Kind::Declare(a,None)}

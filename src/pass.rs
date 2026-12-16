@@ -116,28 +116,15 @@ pub(crate) fn rotation_counts(gate: &Gate) -> (usize, usize) {
 
 /// Number of two-qubit gates in the circuit.
 pub fn count_2q(c: &Circuit) -> usize {
-    c.gates
+    c.gates()
         .iter()
-        .filter(|g| {
-            matches!(
-                g,
-                Gate::cnot { .. }
-                    | Gate::cz { .. }
-                    | Gate::swap(..)
-                    | Gate::cy { .. }
-                    | Gate::ch { .. }
-                    | Gate::cp { .. }
-                    | Gate::crx { .. }
-                    | Gate::cry { .. }
-                    | Gate::crz { .. }
-            )
-        })
+        .filter(|g| qubit_operands(g).0 == 2)
         .count()
 }
 
 /// Circuit depth, where gates on disjoint qubits may occupy the same layer.
 pub fn depth(c: &Circuit) -> usize {
-    let mut next_layer = vec![0; c.num_qubits];
+    let mut next_layer = vec![0; c.num_qubits()];
     for gate in &c.gates {
         let (n, qs) = qubit_operands(gate);
         let layer = qs[..n]

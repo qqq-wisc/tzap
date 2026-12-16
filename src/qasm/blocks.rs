@@ -7,11 +7,11 @@ use crate::{
 };
 use std::{borrow::Cow, fmt::Write, ops::Range, path::PathBuf};
 
-type Registers = [(String, usize, usize)];
+use crate::registers::{RegisterBuilder as Registers, RegisterKind};
 
 /// Expand includes in a trusted program. An empty search path disables file access.
 pub fn resolve_includes<'a>(source: &'a str, paths: &[PathBuf]) -> Result<Cow<'a, str>, String> {
-    crate::qasm3::imports::resolve(source, paths, None)
+    crate::qasm3::imports::resolve(source, paths, crate::program::Version::Two, &mut |_| {})
 }
 
 pub(crate) fn includes(source: &str) -> Result<Vec<(Range<usize>, String)>, String> {
@@ -64,7 +64,10 @@ pub(super) fn guarded<'a>(
         .ok_or_else(bad)?;
     let (name, value) = expr.split_once("==").ok_or_else(bad)?;
     let (name, value) = (name.trim(), value.trim());
-    if !regs.iter().any(|(n, _, _)| n == name) {
+    if !regs
+        .get(name)
+        .is_some_and(|d| d.kind() == RegisterKind::Classical)
+    {
         return Err(format!("line {line}: unknown classical register '{name}'"));
     }
     if value.is_empty()
@@ -147,10 +150,12 @@ impl Block {
             }
             *gate = gate.map_qubits(|id| {
                 *ids.entry(id).or_insert_with(|| {
-                    let q = id as usize;
-                    let (name, base, _) =
-                        &regs[regs.partition_point(|(_, offset, _)| *offset <= q) - 1];
-                    names.push(format!("{name}[{}]", q - base));
+                    names.push(
+                        regs.layout()
+                            .quantum(id)
+                            .expect("resolved qubit")
+                            .to_string(),
+                    );
                     (names.len() - 1) as u32
                 })
             });
@@ -182,64 +187,73 @@ pub(crate) struct Emission {
 }
 
 impl Emission {
-    pub fn emit(
-        &self,
-        gate: &Gate,
-        names: &[String],
-        out: &mut String,
-        indent: &str,
-    ) -> Option<()> {
-        // A single native operation can expand to multiple statements.
-        // Each statement needs its own guard in OpenQASM 2.
-        let mut first = true;
-        let mut emit = |g: &Gate| -> Option<()> {
-            if !first {
-                out.push('\n');
-                out.push_str(indent);
-            }
-            first = false;
-            if let Some(prefix) = &self.guard {
-                out.push_str(prefix);
-            }
-            if self.library {
-                out.push_str(super::emitted_name(g.kind()));
-                if let Some(a) = g.angle() {
-                    write!(out, "({a})").unwrap();
-                }
-            } else if matches!(g, Gate::cnot { .. }) {
-                out.push_str("CX");
-            } else if qubit_operands(g).0 == 1 {
-                out.push_str(&crate::qasm3::builtin(g, |a| Some(a.to_string()))?);
-            } else {
-                // No library in scope. Do not introduce or capture a name.
-                return None;
-            }
-            let (arity, ids) = qubit_operands(g);
-            for (i, &id) in ids[..arity].iter().enumerate() {
-                out.push(if i == 0 { ' ' } else { ',' });
-                out.push_str(&names[id as usize]);
-            }
-            out.push(';');
-            Some(())
-        };
-        if let Gate::ccz {
-            control1,
-            control2,
-            target,
-        } = *gate
-        {
-            emit(&Gate::h(target))?;
-            emit(&Gate::ccx {
-                control1,
-                control2,
-                target,
-            })?;
-            return emit(&Gate::h(target));
+    /// Expand before writing so the guarded statements and their reported
+    /// gate set, counts and depth all describe the same circuit. A program
+    /// cannot rely on the flat writer's extra CCZ definition.
+    pub fn prepare(circuit: &mut Circuit) {
+        if !circuit.gates().iter().any(|gate| {
+            matches!(
+                gate,
+                Gate::ccz { .. }
+                    | Gate::Custom(_)
+                    | Gate::sx(_)
+                    | Gate::swap(..)
+                    | Gate::crx { .. }
+                    | Gate::cry { .. }
+                    | Gate::cswap { .. }
+            )
+        }) {
+            return;
         }
-        let mut result = Some(());
-        super::for_each_emitted(gate, |g| {
-            result = result.and_then(|_| emit(g));
-        });
-        result
+        let mut gates = Vec::with_capacity(circuit.gates().len());
+        for gate in circuit.gates() {
+            super::for_each_emitted(gate, |g| {
+                if let Gate::ccz {
+                    control1,
+                    control2,
+                    target,
+                } = *g
+                {
+                    gates.push(Gate::h(target));
+                    gates.push(Gate::ccx {
+                        control1,
+                        control2,
+                        target,
+                    });
+                    gates.push(Gate::h(target));
+                } else {
+                    gates.push(g.clone());
+                }
+            });
+        }
+        circuit.gates = gates;
+    }
+
+    pub fn emit(&self, g: &Gate, names: &[String], out: &mut String) -> Option<()> {
+        if let Some(prefix) = &self.guard {
+            out.push_str(prefix);
+        }
+        if self.library {
+            out.push_str(super::emitted_name(g.kind()));
+            if let Some(a) = g.angle() {
+                write!(out, "({})", super::checked_parameter(a).ok()?).unwrap();
+            }
+        } else if matches!(g, Gate::cnot { .. }) {
+            out.push_str("CX");
+        } else if qubit_operands(g).0 == 1 {
+            out.push_str(&crate::qasm3::builtin(g, |a| {
+                super::checked_parameter(a).ok()
+            })?);
+        } else {
+            // No library in scope. Do not introduce or capture a name.
+            return None;
+        }
+        let (arity, ids) = qubit_operands(g);
+        for (i, &id) in ids[..arity].iter().enumerate() {
+            out.push(if i == 0 { ' ' } else { ',' });
+            out.push_str(&names[id as usize]);
+        }
+        out.push(';');
+        Some(())
     }
 }

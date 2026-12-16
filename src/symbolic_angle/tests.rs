@@ -350,6 +350,7 @@ fn collision_buckets_and_equal_fingerprints_require_full_keys() {
         panic!()
     };
     let forged = Angle(Value::Shared(Arc::new(Node {
+        qasm_source: None,
         kind: nb.kind.clone(),
         hash: na.hash,
         meta: nb.meta,

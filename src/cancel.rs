@@ -832,7 +832,7 @@ impl Pass for CancelGates {
     fn run_with_state(&self, circuit: &Circuit, state: &mut PassState) -> Circuit {
         let lowered = crate::angle::lowered_if_needed(circuit);
         let circuit = &lowered;
-        let n = circuit.num_qubits;
+        let n = circuit.num_qubits();
         // Cancel self-inverse pairs, shrink Hadamard barriers, and cancel
         // CNOT/CZ pairs across commuting gates — alternated to a combined
         // fixpoint. Each step can expose work for the others: dropping
@@ -2541,7 +2541,7 @@ mod tests {
         let r = CancelGates.run(&c);
         assert_eq!(r.gates.len(), 3);
         assert!(r.has_measurement());
-        assert_eq!(r.num_cbits, 1);
+        assert_eq!(r.num_cbits(), 1);
     }
 
     #[test]
@@ -2724,7 +2724,7 @@ mod tests {
         let c = make_circuit_with_cbits(1, 3, vec![Gate::h(0), Gate::h(0)]);
         let r = CancelGates.run(&c);
         assert_eq!(r.gates.len(), 0);
-        assert_eq!(r.num_cbits, 3);
+        assert_eq!(r.num_cbits(), 3);
     }
 
     #[test]
@@ -3216,7 +3216,7 @@ mod tests {
             [Gate::measure { qubit: 2, cbit: 0 }]
         ));
         assert!(r.has_measurement());
-        assert_eq!(r.num_cbits, 1);
+        assert_eq!(r.num_cbits(), 1);
     }
 
     #[test]

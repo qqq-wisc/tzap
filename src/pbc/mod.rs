@@ -36,9 +36,11 @@ pub use svg::SvgOptions;
 pub use text::TextOptions;
 
 use crate::circuit::{CBit, Gate, GateKind, Qubit, qubit_operands};
+use crate::registers::{RegisterError, RegisterLayout, RegisterSpec};
 use pauli::{Factors, PauliArena};
 use std::fmt;
 use std::ops::{Add, Neg};
+use std::sync::Arc;
 
 /// Exact multiples of pi/8 modulo pi, ignoring global phase.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -312,8 +314,7 @@ pub struct MaxAxisWeights {
 /// its scoped handles, otherwise separately edited clones could alias node IDs.
 #[derive(Debug)]
 pub struct PbcCircuit {
-    num_qubits: usize,
-    num_cbits: usize,
+    layout: Arc<RegisterLayout>,
     arena: PauliArena,
     operations: Vec<PbcOp>,
     output_frame: CliffordFrame,
@@ -328,11 +329,28 @@ impl PbcCircuit {
             u32::try_from(num_qubits).is_ok(),
             "PBC qubit count exceeds u32 range"
         );
+        Self::from_layout(Arc::new(RegisterLayout::from_counts(num_qubits, num_cbits)))
+    }
+
+    /// Create an empty PBC circuit with ordered quantum and classical registers.
+    pub fn from_registers(
+        specs: impl IntoIterator<Item = RegisterSpec>,
+    ) -> Result<Self, RegisterError> {
+        Ok(Self::from_layout(Arc::new(RegisterLayout::from_specs(
+            specs,
+        )?)))
+    }
+
+    pub fn register_layout(&self) -> &RegisterLayout {
+        &self.layout
+    }
+
+    fn from_layout(layout: Arc<RegisterLayout>) -> Self {
+        let num_qubits = layout.num_qubits();
         let mut arena = PauliArena::new();
         let output_frame = CliffordFrame::identity(&mut arena, num_qubits);
         Self {
-            num_qubits,
-            num_cbits,
+            layout,
             arena,
             operations: Vec::new(),
             output_frame,
@@ -340,10 +358,10 @@ impl PbcCircuit {
         }
     }
     pub fn num_qubits(&self) -> usize {
-        self.num_qubits
+        self.layout.num_qubits()
     }
     pub fn num_cbits(&self) -> usize {
-        self.num_cbits
+        self.layout.num_cbits()
     }
     pub fn operations(&self) -> &[PbcOp] {
         &self.operations
@@ -356,13 +374,13 @@ impl PbcCircuit {
     }
     #[cfg(test)]
     pub(crate) fn frame_matches_gates(&self, gates: &[Gate]) -> bool {
-        let mut expected = Self::new(self.num_qubits, self.num_cbits);
+        let mut expected = Self::new(self.num_qubits(), self.num_cbits());
         for gate in gates {
             if expected.push_output_clifford(gate.clone()).is_err() {
                 return false;
             }
         }
-        (0..self.num_qubits as u32).all(|q| {
+        (0..self.num_qubits() as u32).all(|q| {
             [self.output_frame.x(q), self.output_frame.z(q)]
                 .into_iter()
                 .zip([expected.output_frame.x(q), expected.output_frame.z(q)])
@@ -382,7 +400,7 @@ impl PbcCircuit {
     }
 
     pub fn single(&mut self, qubit: Qubit, pauli: Pauli) -> Result<PauliAxis, PbcError> {
-        if qubit as usize >= self.num_qubits {
+        if qubit as usize >= self.num_qubits() {
             return Err(PbcError::QubitOutOfRange(qubit));
         }
         if pauli == Pauli::I {
@@ -415,7 +433,7 @@ impl PbcCircuit {
     pub fn expand(&self, reference: PauliRef, max_cells: usize) -> Result<ExpandedPauli, PbcError> {
         self.arena.check(reference)?;
         let budget = max_cells
-            .checked_sub(self.num_qubits)
+            .checked_sub(self.num_qubits())
             .ok_or(PbcError::ExpansionLimit)?;
         let mut result = ExpandedPauli {
             phase: Phase::One,
@@ -424,7 +442,7 @@ impl PbcCircuit {
         self.arena
             .materialize(&[reference], budget, |_, phase, factors| {
                 result.phase = phase;
-                result.factors = vec![Pauli::I; self.num_qubits];
+                result.factors = vec![Pauli::I; self.num_qubits()];
                 for (&q, &p) in factors {
                     result.factors[q as usize] = p;
                 }
@@ -458,7 +476,7 @@ impl PbcCircuit {
     pub fn measure(&mut self, axis: PauliAxis, target: Option<CBit>) -> Result<MeasId, PbcError> {
         self.arena.check(axis.0)?;
         if let Some(c) = target
-            && c as usize >= self.num_cbits
+            && c as usize >= self.num_cbits()
         {
             return Err(PbcError::ClassicalBitOutOfRange(c));
         }
@@ -507,7 +525,7 @@ impl PbcCircuit {
         if !is_output_clifford(&gate) {
             return Err(PbcError::NonCliffordFrameGate);
         }
-        check_operands(&gate, self.num_qubits)?;
+        check_operands(&gate, self.num_qubits())?;
         self.output_frame.append(&mut self.arena, &gate);
         Ok(())
     }
@@ -587,23 +605,41 @@ impl PbcCircuit {
         Ok(max)
     }
 
-    /// Visit the stored images C†XqC, then C†ZqC, in canonical order.
+    /// Visit potentially changed images C†XqC, then C†ZqC, in canonical order.
+    /// Skip untouched leaves before materialization. Composite expressions
+    /// can still evaluate to the original image and are checked by the visitor.
     pub(crate) fn visit_output_frame(
         &self,
         max_work: usize,
         mut visit: impl FnMut(bool, u32, Phase, &Factors) -> Result<(), PbcError>,
     ) -> Result<usize, PbcError> {
-        let roots: Vec<_> = self.output_frame.roots().collect();
+        let n = self.num_qubits();
+        let mut rows = Vec::new();
+        let mut roots = Vec::new();
+        for (index, root) in self.output_frame.roots().enumerate() {
+            let (is_z, q) = if index < n {
+                (false, index)
+            } else {
+                (true, index - n)
+            };
+            let expected = if is_z { Pauli::Z } else { Pauli::X };
+            if root.phase == Phase::One
+                && self.arena.nodes[root.node]
+                    == (PauliNode::Single {
+                        qubit: q as u32,
+                        pauli: expected,
+                    })
+            {
+                continue;
+            }
+            rows.push((is_z, q as u32));
+            roots.push(root);
+        }
         let stats = self
             .arena
             .materialize(&roots, max_work, |index, phase, factors| {
-                let n = self.num_qubits;
-                let (is_z, q) = if index < n {
-                    (false, index)
-                } else {
-                    (true, index - n)
-                };
-                visit(is_z, q as u32, phase, factors)
+                let (is_z, q) = rows[index];
+                visit(is_z, q, phase, factors)
             })?;
         Ok(stats.work)
     }

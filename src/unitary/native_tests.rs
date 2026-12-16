@@ -353,7 +353,7 @@ fn native_gates_are_preserved_safely_by_existing_passes() {
         }
         // PBC lowers Clifford gates exactly and rejects the rest, naming the
         // decomposition pass, rather than silently dropping them.
-        let single = circuit(3, &[gate.clone()]);
+        let single = circuit(3, std::slice::from_ref(&gate));
         if crate::pbc::needs_decomposition(&gate) {
             assert_eq!(
                 crate::pbc::to_pbc(&single, None).unwrap_err(),
@@ -559,18 +559,23 @@ fn cswap_truth_table_and_decomposition_cover_all_operand_orders() {
                     };
                     let dim = 1 << n;
                     let mut expected = vec![vec![C::ZERO; dim]; dim];
-                    for col in 0..dim {
-                        let row = if col & (1 << (n - 1 - control as usize)) != 0
-                            && ((col >> (n - 1 - first as usize)) & 1)
-                                != ((col >> (n - 1 - second as usize)) & 1)
+                    // Controlled SWAP is its own inverse. Apply it to the output
+                    // basis index to find the unique input column in each row.
+                    for (row, entries) in expected.iter_mut().enumerate() {
+                        let col = if row & (1 << (n - 1 - control as usize)) != 0
+                            && ((row >> (n - 1 - first as usize)) & 1)
+                                != ((row >> (n - 1 - second as usize)) & 1)
                         {
-                            col ^ (1 << (n - 1 - first as usize)) ^ (1 << (n - 1 - second as usize))
+                            row ^ (1 << (n - 1 - first as usize)) ^ (1 << (n - 1 - second as usize))
                         } else {
-                            col
+                            row
                         };
-                        expected[row][col] = C::ONE;
+                        entries[col] = C::ONE;
                     }
-                    assert_literal(&circuit_unitary(&circuit(n, &[gate.clone()])), &expected);
+                    assert_literal(
+                        &circuit_unitary(&circuit(n, std::slice::from_ref(&gate))),
+                        &expected,
+                    );
                     let terms = [
                         Gate::cnot {
                             control: first,

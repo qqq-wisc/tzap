@@ -91,6 +91,14 @@ pub(crate) fn parse_mode(
     let mut scope = wires::Scope::default();
     for s in &block {
         if let Kind::Calibration(name) = s.kind {
+            // Strict conversion removes custom gate declarations. A defcal
+            // could then lose its target or change an emitted basis gate.
+            if strict {
+                return Err(format!(
+                    "line {}: cannot verify defcal calibration for '{name}' in Clifford+T conversion",
+                    1 + source[..s.span.start].matches('\n').count()
+                ));
+            }
             scope.blocked.insert(name);
         }
     }
@@ -103,13 +111,6 @@ pub(crate) fn parse_mode(
             .take_while(|s| !matches!(s.kind, Kind::Include("stdgates.inc")))
             .any(contains_call)
     {
-        if let Some(name) = block
-            .iter()
-            .filter_map(|s| s.kind.binding())
-            .find(|n| operation::is_standard(n))
-        {
-            return Err(format!("stdgates.inc would conflict with '{name}'"));
-        }
         let pos = first.span.start;
         p.overrides
             .push((pos..pos, "include \"stdgates.inc\";\n".into()));
@@ -137,10 +138,12 @@ pub(crate) fn check_basis(
     basis: crate::circuit::GateSet,
     v31: bool,
 ) -> Result<(), String> {
-    fn check(
+    fn check<'a>(
         source: &str,
-        block: &syntax::Block<'_>,
+        block: &syntax::Block<'a>,
         basis: crate::circuit::GateSet,
+        v31: bool,
+        mut scope: wires::Scope<'a>,
     ) -> Result<(), String> {
         for stmt in block {
             let error = |reason: String| {
@@ -153,10 +156,14 @@ pub(crate) fn check_basis(
                 Kind::Call(call) => {
                     let allowed = call.params.is_empty()
                         && match call.modifiers.as_slice() {
-                            [] => GateKind::parse(call.name)
-                                .is_some_and(|g| basis.contains(g) && g != GateKind::Ccz),
+                            [] => {
+                                GateKind::parse(call.name)
+                                    .is_some_and(|g| basis.contains(g) && g != GateKind::Ccz)
+                                    && operation::signature(call.name)
+                                        == Some((0, call.operands.len()))
+                            }
                             [("ctrl", Some("2"))] if call.name == "z" => {
-                                basis.contains(GateKind::Ccz)
+                                basis.contains(GateKind::Ccz) && call.operands.len() == 3
                             }
                             _ => false,
                         };
@@ -166,16 +173,34 @@ pub(crate) fn check_basis(
                             call.name
                         )));
                     }
+                    // Protected statements bypass lowering. Check their
+                    // operands in the actual output scope as well.
+                    scope.check_operands(call).map_err(error)?;
                 }
+                Kind::Constant(name, ty, value) => scope.constant(name, ty, value),
+                Kind::Declare(d, _) => {
+                    scope.declare(d, stmt.span.start + 1).map_err(error)?;
+                }
+                Kind::Alias(name, value) => scope.alias(name, value, v31).map_err(error)?,
                 Kind::Branches(arms) => {
                     for arm in arms {
-                        check(source, arm, basis)?;
+                        check(source, arm, basis, v31, scope.clone())?;
                     }
                 }
-                Kind::For(_, body) | Kind::Subroutine(_, _, body) | Kind::Boxed(body) => {
-                    check(source, body, basis)?
+                Kind::For(name, body) => {
+                    let mut inner = scope.clone();
+                    inner.loop_variable(name);
+                    check(source, body, basis, v31, inner)?;
                 }
-                Kind::OpaqueQuantum | Kind::GlobalPhase(_) => {
+                Kind::Subroutine(_, args, body) => {
+                    let mut inner = scope.subroutine();
+                    for (i, d) in args.iter().enumerate() {
+                        inner.declare(d, stmt.span.start + 1 + i).map_err(error)?;
+                    }
+                    check(source, body, basis, v31, inner)?;
+                }
+                Kind::Boxed(body) => check(source, body, basis, v31, scope.clone())?,
+                Kind::OpaqueQuantum | Kind::TimedCall(_) | Kind::GlobalPhase(_) => {
                     return Err(error(
                         "unsupported timed, phase or calibration operation".into(),
                     ));
@@ -189,38 +214,56 @@ pub(crate) fn check_basis(
         Ok(())
     }
     let block = qasm::program(source, v31).map_err(|err| format!("invalid output: {err}"))?;
-    check(source, &block, basis)
+    check(source, &block, basis, v31, wires::Scope::default())
 }
 
-impl Program<'_> {
-    fn override_definition(
-        &mut self,
-        stmt: &syntax::Statement<'_>,
-        name: &str,
-        scope: &mut wires::Scope<'_>,
-    ) {
-        let line = 1 + self.source[..stmt.span.start].matches('\n').count();
-        self.warnings.push(format!(
-            "line {line}: ignoring redefinition of '{name}', using the internal gate"
-        ));
-        let mut replacement = String::new();
-        if !scope.standard && name != "U" {
-            replacement.push_str("include \"stdgates.inc\";");
-            scope.standard = true;
+// Collect operation spellings for the CLI, without interpreting parameters or
+// expanding custom gates. Only executable calls contribute, not gate bodies.
+pub(crate) fn statement_names(
+    source: &str,
+    names: &mut std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    fn visit(block: &syntax::Block<'_>, names: &mut std::collections::BTreeSet<String>) {
+        for stmt in block {
+            let name = match &stmt.kind {
+                Kind::Call(call) | Kind::TimedCall(call) if call.modifiers.is_empty() => call.name,
+                Kind::Call(call) | Kind::TimedCall(call) => {
+                    let mut name = String::new();
+                    for (modifier, argument) in &call.modifiers {
+                        name.push_str(modifier);
+                        if let Some(arg) = argument {
+                            write!(name, "({arg})").unwrap();
+                        }
+                        name.push_str(" @ ");
+                    }
+                    name.push_str(call.name);
+                    names.insert(name);
+                    continue;
+                }
+                Kind::GlobalPhase(_) => "gphase",
+                Kind::Measure { .. } | Kind::Declare(_, Some(_)) => "measure",
+                Kind::Reset(_) => "reset",
+                Kind::Branches(arms) => {
+                    for arm in arms {
+                        visit(arm, names);
+                    }
+                    continue;
+                }
+                Kind::For(_, body) | Kind::Subroutine(_, _, body) | Kind::Boxed(body) => {
+                    visit(body, names);
+                    continue;
+                }
+                _ => continue,
+            };
+            if !names.contains(name) {
+                names.insert(name.to_owned());
+            }
         }
-        if self.strict {
-            self.overrides.push((stmt.span.clone(), replacement));
-            return;
-        }
-        // These internal spellings are absent from stdgates.inc. Keep
-        // unrewritten calls (including in timed blocks) well defined.
-        match name {
-            "ccz" => replacement.push_str("gate ccz a,b,c { ctrl(2) @ z a,b,c; }"),
-            "cu1" => replacement.push_str("gate cu1(lambda) a,b { cp(lambda) a,b; }"),
-            _ => {}
-        }
-        self.overrides.push((stmt.span.clone(), replacement));
     }
+    let v31 = !matches!(qasm::version(source, true), Ok("3" | "3.0"));
+    let block = qasm::program(source, v31).map_err(|e| e.to_string())?;
+    visit(&block, names);
+    Ok(())
 }
 
 impl Region {
@@ -260,7 +303,7 @@ impl Region {
 // cannot truncate. Check the width of each runtime term before combining it.
 fn parameter(
     angle: &crate::angle::Angle,
-    widths: &std::collections::HashMap<String, u32>,
+    widths: &std::collections::HashMap<String, Option<u32>>,
 ) -> Option<String> {
     fn coefficient(r: crate::symbolic_angle::Rational) -> Option<String> {
         if let Some((n, d)) = r.as_small() {
@@ -281,7 +324,7 @@ fn parameter(
     if angle.has_symbols() {
         use crate::symbolic_angle::view::ExpressionRef;
         return match angle.expression() {
-            ExpressionRef::Symbol(name) => Some(name.to_owned()),
+            ExpressionRef::Symbol(name) => widths.get(name).map(|_| name.to_owned()),
             ExpressionRef::Sum(terms) => {
                 let mut parts = Vec::new();
                 let single = terms.len() == 1;
@@ -291,10 +334,11 @@ fn parameter(
                         return None;
                     };
                     let (n, 1) = k.as_small()? else { return None };
+                    let binding = *widths.get(name)?;
                     // A sign change is exact for floats too. All other
                     // combinations need compatible modular angle types.
                     if !single || n.unsigned_abs() != 1 {
-                        let w = *widths.get(name)?;
+                        let w = binding?;
                         if w > 0 && w < 64 && n.unsigned_abs() >= 1u64 << w {
                             return None;
                         }

@@ -29,7 +29,7 @@ fn negative_indices_address_the_view_before_alias_expansion() {
         );
         let p = parse(&s).unwrap();
         let c = p.regions().next().unwrap();
-        assert_eq!(c.num_qubits, n);
+        assert_eq!(c.num_qubits(), n);
         assert_eq!(
             c.gates()[..4],
             [Gate::x(0), Gate::x(1), Gate::x(0), Gate::x(1)]
@@ -301,7 +301,7 @@ fn readout_slots_track_aliases_overwrites_and_discards() {
     let p = parse(source).unwrap();
     let c = p.regions().next().unwrap();
     assert_eq!(p.regions().len(), 1);
-    assert_eq!(c.num_cbits, 3);
+    assert_eq!(c.num_cbits(), 3);
     let bits: Vec<_> = c
         .gates()
         .iter()

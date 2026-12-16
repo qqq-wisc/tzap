@@ -2,6 +2,7 @@
 
 pub mod angle;
 mod angle_export;
+#[cfg(test)]
 mod angle_expr;
 pub mod angle_stats;
 pub mod symbolic_angle;
@@ -20,9 +21,12 @@ pub mod phase_fold_rand;
 pub mod program;
 pub mod qasm;
 pub mod qasm3;
+pub mod registers;
 pub mod super_opt;
 mod synthesis;
 
+#[cfg(feature = "python")]
+mod output_file;
 #[cfg(feature = "python")]
 mod python;
 

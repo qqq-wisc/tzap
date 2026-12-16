@@ -45,8 +45,8 @@ fn every_angle_gate_is_numeric_with_accurate_conversion_counts() {
         for gate in gates(&angle) {
             let mut input = Circuit::with_cbits(2, 3);
             input = Circuit::from_gates(
-                input.num_qubits,
-                input.num_cbits,
+                input.num_qubits(),
+                input.num_cbits(),
                 vec![gate.clone(), Gate::measure { qubit: 1, cbit: 2 }],
             )
             .unwrap();
@@ -54,7 +54,7 @@ fn every_angle_gate_is_numeric_with_accurate_conversion_counts() {
             assert!(!output.qasm.contains("pi"), "{gate:?}");
             assert_eq!(output.uncertified_conversions, 1, "{gate:?}");
             let parsed = qasm::parse_numeric_sdk(&output.qasm).unwrap();
-            assert_eq!((parsed.num_qubits, parsed.num_cbits), (2, 3));
+            assert_eq!((parsed.num_qubits(), parsed.num_cbits()), (2, 3));
             assert_eq!(parsed.gates().last(), input.gates().last());
             for g in parsed.gates() {
                 if let Some(a) = g.angle() {
@@ -177,4 +177,65 @@ fn sdk_export_splits_nonrepresentable_dyadic_sums_exactly() {
     assert!(qasm::serialize_sdk(&source).is_err());
     let tiny = qasm::parse("qreg q[1]; rz(1/2^1075) q[0];").unwrap();
     assert!(qasm::serialize_sdk(&tiny).is_err());
+}
+
+#[test]
+fn checked_writers_enforce_default_reader_limits() {
+    use tzap::angle::{AngleContext, Limits};
+    let mut context = AngleContext::with_limits(Limits {
+        max_terms: 512,
+        ..Default::default()
+    });
+    let source = (1..=257)
+        .map(|i| format!("sin({i})"))
+        .collect::<Vec<_>>()
+        .join("+");
+    let mut input = Circuit::new(1);
+    input.apply(Gate::rz(context.parse(&source).unwrap(), 0));
+    assert!(qasm::try_serialize(&input).is_err());
+
+    if let Some(wide) = (u32::MAX as usize).checked_add(1) {
+        for c in [Circuit::new(wide), Circuit::with_cbits(1, wide)] {
+            assert!(qasm::try_serialize(&c).is_err());
+            assert!(qasm::serialize_sdk(&c).is_err());
+        }
+    }
+}
+
+#[test]
+fn folds_preserve_readable_exact_parameters() {
+    use tzap::optimize::{Level, Options, PassName, optimize};
+    let input =
+        qasm::parse("qreg q[1]; rz(1.0000000000000002^1100) q[0]; x q[0]; rz(2) q[0];").unwrap();
+    for pass in [
+        None,
+        Some(PassName::PhaseFoldRand),
+        Some(PassName::PhaseFoldPauli),
+        Some(PassName::PhaseFoldDense),
+        Some(PassName::PhaseFoldSparse),
+        Some(PassName::CnotMin),
+    ] {
+        let opts = Options {
+            level: Level::O1,
+            passes: pass.map(|p| vec![p]),
+            ..Default::default()
+        };
+        let (out, _) = optimize(&input, &opts).unwrap();
+        let reparsed = qasm::parse(&out.to_qasm()).unwrap();
+        assert_eq!(reparsed.gates(), input.gates(), "{pass:?}");
+    }
+}
+
+#[test]
+fn binary64_import_preserves_both_signs_of_the_smallest_subnormal() {
+    for sign in [0, 1u64 << 63] {
+        let x = f64::from_bits(sign | 1);
+        let a = Angle::from_f64(x).unwrap();
+        assert!(!a.is_zero());
+        let src = format!("qreg q[1]; rz({x:e}) q[0];");
+        assert_eq!(
+            qasm::parse_numeric_sdk(&src).unwrap().gates()[0].angle(),
+            Some(&a)
+        );
+    }
 }

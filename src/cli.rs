@@ -3,10 +3,11 @@
 //! `tzap::optimize` — this module only maps flags onto an
 //! [`Options`](tzap::optimize::Options).
 
-use std::process;
+use std::{io::Write, path::Path, process};
 
 use tzap::optimize::{DEFAULT_RZ_EPSILON, Level, Options, PassName, SuperOptBounds, SuperOptGates};
 
+use crate::output_file::{aliases_stream, conflicts_with_library, same_destination};
 use crate::ui::{Ui, Verbosity};
 
 /// The path spelling that means "the standard stream" rather than a file, for
@@ -49,16 +50,18 @@ fn parse_pass_list(list: &str) -> PassList {
         to_pbc: false,
         pbc_opt: false,
     };
-    let names: Vec<&str> = list
-        .split(',')
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if names.is_empty() {
+    let names: Vec<&str> = list.split(',').map(str::trim).collect();
+    if names.iter().all(|s| s.is_empty()) {
         arg_error(
             "--passes requires at least one pass name \
              (e.g. --passes CancelGates,PhaseFoldRand)",
         );
+    }
+    if list.trim_end().ends_with(',') {
+        arg_error("--passes requires another pass name after the comma");
+    }
+    if names.contains(&"") {
+        arg_error("--passes contains an empty pass name");
     }
     for name in names {
         match name {
@@ -193,7 +196,7 @@ pub(crate) struct Opts {
 /// argument-parsing failure, so all CLI errors share one unmistakable
 /// prefix instead of some being phrased as errors and others not.
 pub(crate) fn arg_error(msg: impl std::fmt::Display) -> ! {
-    eprintln!("Error: {msg}");
+    let _ = writeln!(std::io::stderr(), "Error: {msg}");
     process::exit(1);
 }
 
@@ -225,6 +228,51 @@ fn parse_path_arg(args: &[String], i: usize, flag_name: &str, what: &str) -> Str
             "{flag_name} requires {what}, got '{value}' (use ./ for a path starting with '-')"
         )),
         _ => arg_error(format!("{flag_name} requires {what}")),
+    }
+}
+
+fn writes_stdout(name: &str) -> bool {
+    if name == STREAM_PATH {
+        return true;
+    }
+    let path = Path::new(name);
+    // On macOS /dev/fd has its own device and inode numbers, including
+    // when a symlink such as /dev/stdout refers to a pipe.
+    #[cfg(unix)]
+    if path
+        .canonicalize()
+        .is_ok_and(|p| p == Path::new("/dev/fd/1"))
+    {
+        return true;
+    }
+    aliases_stream(path, same_file::Handle::stdout())
+}
+
+pub(crate) fn check_library_path(run: &Run, library: &Path) {
+    for name in [run.output_path.as_deref(), run.visualize_pbc.as_deref()]
+        .into_iter()
+        .flatten()
+    {
+        if conflicts_with_library(name, library) {
+            arg_error(format!(
+                "output would overwrite included file '{}'",
+                library.display()
+            ));
+        }
+    }
+}
+
+/// Check before writing either destination and again once the first file
+/// exists, when the filesystem can resolve aliases such as case variants.
+pub(crate) fn check_output_paths(output: Option<&str>, svg: Option<&str>) {
+    let (Some(output), Some(svg)) = (output, svg) else {
+        return;
+    };
+    if writes_stdout(output) && writes_stdout(svg) {
+        arg_error("--visualize-pbc and the circuit output (-o) cannot both write to stdout");
+    }
+    if output != STREAM_PATH && same_destination(Path::new(output), Path::new(svg)) {
+        arg_error("--visualize-pbc and the circuit output (-o) require different files");
     }
 }
 
@@ -296,6 +344,8 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
     let mut superopt_window_gates: Option<usize> = None;
     let mut superopt_murm_entries: Option<usize> = None;
     let mut superopt_gates = SuperOptGates::Auto;
+    let mut basis_given = false;
+    let mut circuit_flag = None;
     let mut quiet = false;
     let mut json = false;
     let mut cache_dir: Option<String> = None;
@@ -308,7 +358,28 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
     let mut version = false;
     let mut i = 1;
     while i < args.len() {
-        match args[i].as_str() {
+        // Record actual option names, skipping values consumed below. Even
+        // an explicit default is a circuit option on a cache-only command.
+        let option = args[i].as_str();
+        if option.starts_with('-')
+            && !matches!(
+                option,
+                "-" | "--cache-info"
+                    | "--clear-cache"
+                    | "--cache-dir"
+                    | "--json"
+                    | "-q"
+                    | "--quiet"
+                    | "--help"
+                    | "-h"
+                    | "--version"
+                    | "-V"
+                    | "-v"
+            )
+        {
+            circuit_flag.get_or_insert(option);
+        }
+        match option {
             "--help" | "-h" => help = true,
             "--version" | "-v" | "-V" => version = true,
             "--decompose-rotations" | "--decompose-rz" => decompose_rotations = true,
@@ -332,11 +403,21 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
             "--to-clifford-t" => to_clifford_t = true,
             "--keep-ccx" => keep_ccx = true,
             "--superopt-gates" => {
+                if basis_given {
+                    arg_error("--superopt-gates specified twice");
+                }
+                basis_given = true;
                 i += 1;
                 let value = args
                     .get(i)
                     .filter(|v| !v.starts_with('-'))
                     .map_or("", String::as_str);
+                if args
+                    .get(i + 1)
+                    .is_some_and(|s| s.trim_start().starts_with(','))
+                {
+                    arg_error("keep the comma-separated --superopt-gates list in one argument");
+                }
                 superopt_gates =
                     SuperOptGates::parse(value).unwrap_or_else(|error| arg_error(error));
             }
@@ -371,11 +452,18 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
                         )
                     });
                 let mut list = list.clone();
+                // After a comma, even a misspelled pass belongs to the list.
+                // Retain support for space-separated known pass names.
                 while let Some(next) = args.get(i + 1) {
-                    if next.starts_with('-') || !looks_like_pass_list_fragment(next) {
+                    if next.starts_with('-') {
                         break;
                     }
-                    list.push(',');
+                    if !list.trim_end().ends_with(',') && !next.trim_start().starts_with(',') {
+                        if !looks_like_pass_list_fragment(next) {
+                            break;
+                        }
+                        list.push(',');
+                    }
                     list.push_str(next);
                     i += 1;
                 }
@@ -410,12 +498,11 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
             }
             "--visualize-pbc" => {
                 i += 1;
-                visualize_pbc = Some(parse_path_arg(
-                    &args,
-                    i,
-                    "--visualize-pbc",
-                    "an output SVG file path",
-                ));
+                let path = parse_path_arg(&args, i, "--visualize-pbc", "an output SVG file path");
+                if visualize_pbc.is_some() {
+                    arg_error("--visualize-pbc specified twice");
+                }
+                visualize_pbc = Some(path);
             }
             "--pbc-expansion-budget" => {
                 i += 1;
@@ -437,7 +524,14 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
             }
             "-o" => {
                 i += 1;
-                output_path = Some(parse_path_arg(&args, i, "-o", "an output file path"));
+                let path = parse_path_arg(&args, i, "-o", "an output file path");
+                if output_path.is_some() {
+                    if json && writes_stdout(&path) {
+                        arg_error("output specified twice and --json already writes to stdout");
+                    }
+                    arg_error("output specified twice");
+                }
+                output_path = Some(path);
             }
             // Hidden: not listed in --help, for experimentation with SuperOpt's
             // window/MURM bounds without a rebuild.
@@ -466,6 +560,14 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
                 if input_path.is_none() {
                     input_path = Some(args[i].clone());
                 } else if output_path.is_none() {
+                    if passes.is_some() && args[i] != STREAM_PATH {
+                        arg_error("use a comma-separated --passes list and -o for the output file");
+                    }
+                    if matches!(superopt_gates, SuperOptGates::Explicit(_))
+                        && args[i] != STREAM_PATH
+                    {
+                        arg_error("use -o for the output file after --superopt-gates");
+                    }
                     output_path = Some(args[i].clone());
                 } else {
                     arg_error(format!(
@@ -522,15 +624,8 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
                  it only reports on or clears tzap's on-disk cache"
             ));
         }
-        if to_clifford_t
-            || keep_ccx
-            || passes
-                .as_ref()
-                .is_some_and(|p| p.contains(&PassName::ToCliffordT))
-        {
-            arg_error(format!(
-                "{flag} cannot be combined with --to-clifford-t, --keep-ccx or the ToCliffordT pass"
-            ));
+        if let Some(option) = circuit_flag {
+            arg_error(format!("{flag} cannot be combined with {option}"));
         }
         return Opts {
             action: if cache_info {
@@ -554,8 +649,13 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
         );
     };
 
-    if optimization_level.is_some() && (passes.is_some() || fixpoint) {
-        arg_error("-O1, -O2, -O3, and -Osuper cannot be combined with --passes or --fixpoint");
+    if optimization_level == Some(Level::O2) && (passes.is_some() || fixpoint) {
+        arg_error("-O2 cannot be combined with --passes or --fixpoint");
+    }
+    if let Some(level) = optimization_level
+        && passes.is_some()
+    {
+        arg_error(format!("-{level:?} cannot be combined with --passes"));
     }
     if keep_ccx
         && !(to_clifford_t
@@ -591,10 +691,14 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
              or leave it out",
         );
     }
-    if to_pbc && fixpoint && passes.is_none() {
+    if fixpoint
+        && optimization_level.is_none()
+        && (to_pbc || pbc_passes.0)
+        && passes.as_ref().is_none_or(Vec::is_empty)
+    {
         arg_error(
-            "--fixpoint repeats gate-level passes, which --to-pbc turns off — use -O3 \
-             (a fixpoint) or --passes <list> --fixpoint",
+            "--fixpoint requires gate-level passes — use -O3 with --to-pbc \
+             or list gate passes before ToPbc in --passes",
         );
     }
     if pbc_no_opt && !to_pbc && visualize_pbc.is_none() {
@@ -635,43 +739,70 @@ pub(crate) fn parse_args(args: &[String]) -> Opts {
             "--pbc-max-weight bounds PBC output — combine it with --to-pbc or --visualize-pbc",
         );
     }
-    if let (Some(output), Some(svg)) = (&output_path, &visualize_pbc)
-        && output != STREAM_PATH
+    if visualize_pbc.as_deref() == Some(STREAM_PATH) {
+        arg_error("--visualize-pbc requires an SVG file path (use ./- for a file named '-')");
+    }
+    check_output_paths(output_path.as_deref(), visualize_pbc.as_deref());
+    for name in [output_path.as_deref(), visualize_pbc.as_deref()]
+        .into_iter()
+        .flatten()
     {
-        // Existing destinations can have multiple spellings. Normalize
-        // relative paths even if neither file has been created yet.
-        let destination = |name: &str| {
-            std::fs::canonicalize(name)
-                .or_else(|_| std::path::absolute(name))
-                .unwrap_or_else(|_| name.into())
+        if name != STREAM_PATH && aliases_stream(Path::new(name), same_file::Handle::stderr()) {
+            arg_error("output and diagnostic messages cannot share stderr");
+        }
+    }
+    if let Some(svg) = visualize_pbc.as_deref() {
+        let path = Path::new(svg);
+        let overwrites_input = if input_path == STREAM_PATH {
+            aliases_stream(path, same_file::Handle::stdin())
+        } else {
+            same_destination(Path::new(&input_path), path)
         };
-        if destination(output) == destination(svg) {
-            arg_error("--visualize-pbc and the circuit output (-o) require different files");
+        if overwrites_input {
+            arg_error("--visualize-pbc would overwrite the input circuit");
+        }
+        if json && writes_stdout(svg) {
+            arg_error("--json and --visualize-pbc cannot both write to stdout");
         }
     }
     // Two writers, one stream: whichever won, the other's output would be
     // interleaved into it and neither would parse. Better to say so than to
     // emit a QASM file with a JSON object spliced through it.
-    if json && output_path.as_deref() == Some(STREAM_PATH) {
+    if json && output_path.as_deref().is_some_and(writes_stdout) {
         let file = if to_pbc { "out.pbc" } else { "out.qasm" };
         arg_error(format!(
-            "--json and `-o -` both write to stdout — write the circuit to a \
+            "--json and the circuit output (-o) both write to stdout — write the circuit to a \
              file (-o {file}) and keep --json on stdout, or drop --json"
         ));
     }
-    // Flags that only configure gate-level optimization, which is off.
+    // Selective decompositions still run on chunks under --to-pbc.
+    // A bare PBC conversion and ToCliffordT both run on the whole circuit.
     let mut ignored = Vec::new();
-    if gate_opts_off {
+    if passes
+        .as_ref()
+        .is_some_and(|p| {
+            let target = tzap::clifford_t::ToCliffordT { keep_ccx, ..Default::default() };
+            let mut converted = false;
+            p.iter().all(|&name| match name {
+                PassName::ToCliffordT => { converted = true; true }
+                PassName::SuperOpt if converted => matches!(superopt_gates,
+                    SuperOptGates::Explicit(basis) if basis.intersection(target.basis()).is_empty()),
+                _ => false,
+            })
+        })
+    {
         if parallel.is_some() {
             ignored.push("--parallel/--no-parallel");
         }
-        if superopt_qubits.is_some()
+        parallel = Some(false);
+    }
+    if (gate_opts_off || passes.as_ref().is_some_and(Vec::is_empty))
+        && (superopt_qubits.is_some()
             || superopt_window_gates.is_some()
             || superopt_murm_entries.is_some()
-            || !matches!(superopt_gates, SuperOptGates::Auto)
-        {
-            ignored.push("--superopt-*");
-        }
+            || !matches!(superopt_gates, SuperOptGates::Auto))
+    {
+        ignored.push("--superopt-*");
     }
 
     Opts {

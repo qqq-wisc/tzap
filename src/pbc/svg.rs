@@ -58,7 +58,7 @@ pub struct SvgOptions {
     /// Draw the output Clifford, when not the identity, as a final box "C".
     /// Off by default: the paper leaves it out.
     pub show_frame: bool,
-    /// Label measurements with their classical register and conditional
+    /// Label measurements with their outcome ID and any classical target, and conditional
     /// rotations with their condition (the paper shows neither).
     pub show_targets: bool,
     /// Sparse materialization budget, as for text export.
@@ -151,6 +151,7 @@ enum Kind {
     Measure {
         negative: bool,
         target: Option<String>,
+        label: String,
     },
     Frame,
 }
@@ -164,7 +165,7 @@ impl PbcCircuit {
     /// An SVG drawing of the circuit. Only the first `max_operations`
     /// operations' axes are materialized.
     pub fn to_svg_with(&self, options: SvgOptions) -> Result<String, PbcError> {
-        let n = self.num_qubits;
+        let n = self.num_qubits();
         let shown = self.operations.len().min(options.max_operations);
         let truncated = shown < self.operations.len();
         let mut items = Vec::with_capacity(shown + 1);
@@ -193,9 +194,17 @@ impl PbcCircuit {
                             negative,
                             Some(format!("if {if_one}")),
                         ),
-                        PbcOp::Measure { target, .. } => Kind::Measure {
+                        PbcOp::Measure {
+                            target, outcome, ..
+                        } => Kind::Measure {
                             negative,
+                            // Keep the scheduling key independent of the
+                            // outcome: writes to the same bit stay ordered.
                             target: target.map(|c| format!("c{c}")),
+                            label: match target {
+                                Some(c) => format!("{outcome}/c{c}"),
+                                None => outcome.to_string(),
+                            },
                         },
                     };
                     // A zero rotation is the identity: nothing to draw.
@@ -482,7 +491,7 @@ fn draw(
         // Small annotations below the box: measurement target or condition.
         let note = match &item.kind {
             _ if !show_targets => None,
-            Kind::Measure { target, .. } => target.as_deref(),
+            Kind::Measure { label, .. } => Some(label.as_str()),
             Kind::Rotation { condition, .. } => condition.as_deref(),
             Kind::Frame => None,
         };

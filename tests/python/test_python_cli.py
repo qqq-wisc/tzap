@@ -1,3 +1,4 @@
+import os
 import subprocess
 import sys
 from types import SimpleNamespace
@@ -96,6 +97,44 @@ def test_module_supports_positional_output(tmp_path):
 
     assert completed.returncode == 0
     assert output.exists()
+
+
+@pytest.mark.parametrize("output", [["-o", "-"], ["-"]])
+def test_module_uses_standard_streams_for_dash(tmp_path, output):
+    literal = tmp_path / "-"
+    literal.write_text("sentinel")
+    completed = subprocess.run(
+        [sys.executable, "-m", "tzap", "-", "-O1", *output],
+        cwd=tmp_path,
+        check=False,
+        input=QASM,
+        text=True,
+        capture_output=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert len(qasm2.loads(completed.stdout).data) == 0
+    assert "2 -> 0 gates" in completed.stderr
+    assert literal.read_text() == "sentinel"
+
+
+def test_module_rejects_capped_fixpoint_but_supports_o1(tmp_path):
+    source = tmp_path / "input.qasm"
+    source.write_text(QASM)
+    completed = run_module(source, "-O2", "--fixpoint")
+    assert completed.returncode == 2
+    assert "--fixpoint" in completed.stderr and "-O2" in completed.stderr
+    assert run_module(source, "-O1", "--fixpoint").returncode == 0
+
+
+def test_module_rejects_incomplete_pass_list_before_writing(tmp_path):
+    source = tmp_path / "input.qasm"
+    source.write_text(QASM)
+    output = tmp_path / "PhazeFoldRand"
+    output.write_text("sentinel")
+    completed = run_module("--passes", "CancelGates,", source, output)
+    assert completed.returncode == 2
+    assert "--passes" in completed.stderr
+    assert output.read_text() == "sentinel"
 
 
 def test_module_custom_pass_pipeline(tmp_path):
@@ -201,6 +240,7 @@ def test_main_forwards_every_optimizer_flag(monkeypatch, tmp_path, rotation_flag
     assert captured == {
         "qasm": QASM,
         "options": {
+            "protected_output": None,
             "level": "Osuper",
             "passes": None,
             "fixpoint": True,
@@ -255,7 +295,7 @@ def test_main_normalizes_comma_separated_passes(monkeypatch, tmp_path):
             [
                 str(source),
                 "--passes",
-                " CancelGates, , PhaseFoldRand ",
+                " CancelGates, PhaseFoldRand ",
             ]
         )
         == 0
@@ -322,3 +362,174 @@ def test_clifford_t_with_custom_includes_and_keep_ccx(tmp_path, flags):
     assert result.returncode == 0, result.stderr
     output = dst.read_text()
     assert "ccx " in output and "cswap" not in output and "foo" not in output
+
+
+@pytest.mark.parametrize(
+    "fragment", [",PhazeFoldRand", "PhaseFoldRand", "PhazeFoldRand"]
+)
+@pytest.mark.parametrize(
+    "option", [["--passes", "CancelGates"], ["--passes=CancelGates"]]
+)
+def test_pass_fragment_cannot_become_output(tmp_path, fragment, option):
+    source = tmp_path / "input.qasm"
+    source.write_text(QASM)
+    destination = tmp_path / fragment
+    destination.write_text("sentinel")
+    result = subprocess.run(
+        [sys.executable, "-m", "tzap", source, *option, fragment],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "--passes" in result.stderr
+    assert destination.read_text() == "sentinel"
+
+
+@pytest.mark.parametrize("extra", [",Typo", "PhaseFoldRand"])
+def test_pass_list_preceding_source_cannot_shift_input_to_output(tmp_path, extra):
+    source = tmp_path / "input.qasm"
+    source.write_text(QASM)
+    (tmp_path / extra).write_text(QASM)
+    result = subprocess.run(
+        [sys.executable, "-m", "tzap", "--passes", "CancelGates", extra, source],
+        cwd=tmp_path,
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 2
+    assert "--passes" in result.stderr
+    assert source.read_text() == QASM
+
+
+def test_pass_list_allows_trailing_stdout(tmp_path):
+    source = tmp_path / "input.qasm"
+    source.write_text(QASM)
+    result = run_module(source, "--passes", "CancelGates", "-")
+    assert result.returncode == 0, result.stderr
+    assert len(qasm2.loads(result.stdout).data) == 0
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX pipe semantics")
+@pytest.mark.parametrize("args", [["-", "-O1", "-o", "-"], ["--help"], ["--version"]])
+def test_closed_stdout_pipe_exits_cleanly(args):
+    reader, writer = os.pipe()
+    os.close(reader)
+    with os.fdopen(writer, "wb") as pipe:
+        result = subprocess.run(
+            [sys.executable, "-m", "tzap", *args],
+            input=QASM,
+            text=True,
+            stdout=pipe,
+            check=False,
+            stderr=subprocess.PIPE,
+        )
+    assert result.returncode == 0
+    assert result.stderr == ""
+
+
+def test_output_paths_must_be_nonempty_and_unique(tmp_path):
+    source = tmp_path / "in.qasm"
+    source.write_text(QASM)
+    other = tmp_path / "other.qasm"
+    for options in [["--output="], ["-o", other, "-o", source], [other, "-o", source]]:
+        assert run_module(source, *options).returncode == 2
+        assert source.read_text() == QASM
+        assert not other.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file-size limit")
+def test_failed_in_place_conversion_leaves_source_intact(tmp_path):
+    source = tmp_path / "in.qasm"
+    initial = 'OPENQASM 2.0; include "qelib1.inc"; qreg q[3]; ccx q[0],q[1],q[2];'
+    source.write_text(initial)
+    # Set the cap in a fresh interpreter, keeping the pytest process unaffected.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import resource,signal,sys\n"
+                "from tzap._cli import main\n"
+                "signal.signal(signal.SIGXFSZ, signal.SIG_IGN)\n"
+                "resource.setrlimit(resource.RLIMIT_FSIZE, (90,90))\n"
+                "sys.exit(main())"
+            ),
+            source,
+            "-O1",
+            "--to-clifford-t",
+            "-o",
+            source,
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 1
+    assert b"Error:" in result.stderr
+    assert source.read_text() == initial
+    assert list(tmp_path.iterdir()) == [source]
+
+
+def test_broken_named_output_is_a_write_error(tmp_path, monkeypatch, capsys):
+    def disconnected(path, text):
+        raise BrokenPipeError("output pipe disconnected")
+
+    source = tmp_path / "in.qasm"
+    source.write_text(QASM)
+    monkeypatch.setattr(_cli, "_write_output", disconnected)
+    assert _cli.main([str(source), "-O1", "-o", "pipe"]) == 1
+    assert "output pipe disconnected" in capsys.readouterr().err
+
+
+def test_wheel_protects_included_library_and_split_basis_args(tmp_path):
+    src = tmp_path / "in.qasm"
+    text = 'OPENQASM 3.0; include "stdgates.inc"; include "g.inc"; qubit q; foo q;'
+    src.write_text(text)
+    library = tmp_path / "g.inc"
+    library.write_text("gate foo a { x a; }")
+    result = run_module(src, "-O1", "-o", library)
+    assert result.returncode == 1
+    assert "included file" in result.stderr
+    assert library.read_text() == "gate foo a { x a; }"
+    for fragment in [",z", "z"]:
+        (tmp_path / fragment).write_text(QASM)
+        for args in [
+            [src, "--superopt-gates", "x", fragment],
+            ["--superopt-gates", "x", fragment, src],
+        ]:
+            result = subprocess.run(
+                [sys.executable, "-m", "tzap", *args],
+                cwd=tmp_path,
+                capture_output=True,
+                check=False,
+            )
+            assert result.returncode == 2
+            assert src.read_text() == text
+            assert (tmp_path / fragment).read_text() == QASM
+
+
+def test_module_preserves_carriage_returns_for_validation(tmp_path):
+    source = tmp_path / "in.qasm"
+    source.write_bytes(b"OPENQASM 2.0; qreg q[1]; x q[0]; // note\rx q[0];\n")
+    result = run_module(source, "-O1")
+    assert result.returncode != 0
+    assert "carriage return" in result.stderr
+
+
+def test_module_rejects_repeated_basis(tmp_path):
+    source = tmp_path / "in.qasm"
+    source.write_text(QASM)
+    result = run_module(source, "--superopt-gates", "cz", "--superopt-gates", "base")
+    assert result.returncode == 2
+    assert "--superopt-gates" in result.stderr
+
+
+@pytest.mark.parametrize("passes", [",CancelGates", "CancelGates, ,PhaseFoldRand"])
+def test_module_rejects_empty_pass_names(tmp_path, passes):
+    source = tmp_path / "input.qasm"
+    source.write_text(QASM)
+    result = run_module(source, "--passes", passes)
+    assert result.returncode == 2
+    assert "--passes" in result.stderr

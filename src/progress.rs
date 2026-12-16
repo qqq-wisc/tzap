@@ -299,7 +299,7 @@ impl Ui {
         if !self.live() {
             return;
         }
-        eprint!("{}\x1b[{n}A", "\n".repeat(n));
+        let _ = write!(io::stderr(), "{}\x1b[{n}A", "\n".repeat(n));
         let _ = io::stderr().flush();
     }
 
@@ -312,11 +312,11 @@ impl Ui {
             return;
         }
         for i in 0..n {
-            eprint!("\x1b[2K");
+            let _ = write!(io::stderr(), "\x1b[2K");
             if i + 1 < n {
-                eprintln!();
+                let _ = writeln!(io::stderr());
             } else if n > 1 {
-                eprint!("\x1b[{}A", n - 1);
+                let _ = write!(io::stderr(), "\x1b[{}A", n - 1);
             }
         }
         let _ = io::stderr().flush();
@@ -352,7 +352,7 @@ impl Ui {
         } else {
             out.push('\r');
         }
-        eprint!("{out}");
+        let _ = write!(io::stderr(), "{out}");
         let _ = io::stderr().flush();
     }
     /// Redraw a live "% reduction so far" progress box under `title`: a

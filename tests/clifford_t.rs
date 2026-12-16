@@ -165,6 +165,18 @@ fn unsupported_source_never_overwrites_output() {
         ("OPENQASM 3.1; qubit q; ry(pi/4)[1ns] q;", "timed"),
         ("OPENQASM 3.1; qubit q; cal { waveform }", "calibration"),
         (
+            "OPENQASM 3.1; include \"stdgates.inc\"; defcal x $0 { pulse(); } x $0;",
+            "defcal",
+        ),
+        (
+            "OPENQASM 3.1; include \"stdgates.inc\"; gate foo a { h a; } defcal foo $0 { pulse(); } x $0;",
+            "defcal",
+        ),
+        (
+            "OPENQASM 3.1; defcal measure $0 -> bit { capture(); } bit b = measure $0;",
+            "defcal",
+        ),
+        (
             "OPENQASM 3.1; qubit q; duration d = durationof({x q;});",
             "durationof",
         ),
@@ -490,5 +502,166 @@ fn invalid_budget_is_rejected_even_without_gate_regions() {
             panic!("accepted {epsilon}");
         };
         assert!(error.to_string().contains("epsilon"));
+    }
+}
+
+#[test]
+fn input_metadata_uses_the_regions_selected_for_conversion() {
+    let src = format!("{HEADER}gate foo(theta) q {{ ry(theta) q; }} qubit a; foo(pi/4) a;");
+    for args in [
+        &["-O1", "--to-clifford-t"][..],
+        &["--passes", "ToCliffordT"],
+    ] {
+        let mut flags = vec!["-", "-q", "--json"];
+        flags.extend_from_slice(args);
+        let result = Tzap::new(&flags).stdin(&src).run().ok("custom input");
+        let json = Json::parse(&result.stdout);
+        assert_eq!(json.at("input/gate_set").strings(), ["ry"]);
+        assert_eq!(json.at("openqasm3/regions").as_usize(), 1);
+        assert_eq!(json.at("metrics/input/gates").as_usize(), 1);
+    }
+}
+
+#[test]
+fn conversion_binding_is_scoped_to_the_requested_target() {
+    use tzap::optimize::{Level, Options};
+    use tzap::program::Version;
+
+    let source = format!("{HEADER}gate foo(theta) a {{ ry(theta) a; }} qubit q; foo(pi/4) q;");
+    let options = Options {
+        level: Level::O1,
+        to_clifford_t: true,
+        ..Options::default()
+    };
+    let program = Version::Three
+        .parse_for_optimization(&source, false, &options)
+        .unwrap();
+    assert_eq!(program.regions().len(), 1);
+    check(&program.optimize(&options).unwrap().qasm, false);
+    // Neither a later run without a target nor an external backend should
+    // inherit the conversion writer's removal of the custom definition.
+    let normal = Options {
+        to_clifford_t: false,
+        ..options
+    };
+    assert_eq!(program.optimize(&normal).unwrap().qasm, source);
+    assert_eq!(
+        program.rewrite_regions(|c| Ok(c.clone())).unwrap().qasm,
+        source
+    );
+}
+
+#[test]
+fn drawing_preserves_the_same_named_registers_and_output_as_plain_qasm() {
+    let dir = tempfile::tempdir().unwrap();
+    let drawing = dir.path().join("circuit.svg");
+    let out = dir.path().join("result.qasm");
+    let source = "OPENQASM 2.0; include \"qelib1.inc\"; qreg data[2];
+        creg first[1]; creg second[1]; t data[0]; t data[0];
+        measure data[0] -> second[0]; measure data[1] -> first[0];";
+    let svg = drawing.to_str().unwrap();
+    let with_drawing = run(source, &["-O1", "--visualize-pbc", svg]);
+    assert_eq!(with_drawing, run(source, &["-O1"]));
+    let plain = run(source, &["-O1", "--to-clifford-t"]);
+    let result = Tzap::new(&[
+        "-",
+        "-O1",
+        "--to-clifford-t",
+        "--visualize-pbc",
+        svg,
+        "--json",
+        "-o",
+        out.to_str().unwrap(),
+    ])
+    .stdin(source)
+    .run()
+    .ok("draw a named-register circuit");
+    assert_eq!(fs::read_to_string(out).unwrap(), plain);
+    assert!(plain.contains("measure data[0] -> second[0];"));
+    assert!(plain.contains("measure data[1] -> first[0];"));
+    assert!(fs::read_to_string(drawing).unwrap().contains("<svg"));
+    let json = Json::parse(&result.stdout);
+    assert_eq!(json.at("input/registers"), json.at("output/registers"));
+    assert_eq!(json.at("input/registers").arr().len(), 3);
+    assert!(result.stdout.contains("\"converted\""));
+}
+
+#[test]
+fn pbc_conversion_retries_flat_input_after_include_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("defs.inc"), "gate foo a { t a; }").unwrap();
+    let src = "OPENQASM 2.0; include \"qelib1.inc\"; include \"defs.inc\"; qreg q[1]; foo q[0];";
+    let output = run(src, &["--to-pbc", "-I", dir.path().to_str().unwrap()]);
+    assert_eq!(
+        output,
+        run(
+            &src.replace("include \"defs.inc\";", "gate foo a { t a; }"),
+            &["--to-pbc"]
+        )
+    );
+}
+
+#[test]
+fn remapping_keeps_classical_targets_in_bounds() {
+    use tzap::{
+        circuit::{Circuit, remap_subcircuit},
+        clifford_t::ToCliffordT,
+    };
+    let c =
+        Circuit::from_qasm("OPENQASM 2.0; qreg q[3]; creg c[5]; measure q[2] -> c[4];").unwrap();
+    let sub = remap_subcircuit(c.gates(), &[2]);
+    assert_eq!(sub.num_cbits(), 5);
+    assert_eq!(
+        Circuit::from_qasm(&sub.to_qasm()).unwrap().gates(),
+        sub.gates()
+    );
+    let sub = Circuit::from_gates(1, 4, sub.into_gates()).unwrap();
+    assert!(ToCliffordT::default().try_run(&sub).is_err());
+}
+
+#[test]
+fn explicit_superopt_cannot_reintroduce_decomposed_families() {
+    for (gate, pass) in [
+        ("cz", "DecomposeCz"),
+        ("ccx", "DecomposeToffoli"),
+        ("ccz", "DecomposeToffoli"),
+    ] {
+        let operands = if gate == "cz" {
+            "q[0],q[1]"
+        } else {
+            "q[0],q[1],q[2]"
+        };
+        let source = format!("OPENQASM 2.0; include \"qelib1.inc\"; qreg q[3]; {gate} {operands};");
+        for extra in [vec![], vec!["--fixpoint", "--parallel"]] {
+            let passes = format!("{pass},SuperOpt");
+            let mut flags = vec!["--passes", passes.as_str(), "--superopt-gates", gate];
+            flags.extend(extra);
+            let output = run(&source, &flags);
+            assert!(!output.contains(&format!("{gate} q[")), "{output}");
+        }
+    }
+}
+
+#[test]
+fn protected_calls_still_require_the_target_arity() {
+    for bad in ["box { cx q; }", "@mine\nh q,q;", "box { ctrl(2) @ z q; }"] {
+        let source = format!("{HEADER} qubit q; {bad}");
+        Tzap::new(&["-", "-q", "-O1", "--to-clifford-t", "--keep-ccx", "-o", "-"])
+            .stdin(&source)
+            .run()
+            .failed(&source);
+    }
+}
+
+#[test]
+fn numeric_and_symbolic_rotations_keep_separate_synthesis_boundaries() {
+    for prefix in ["", "rz(a) q; rx(1e-14) q;"] {
+        let source = format!("{HEADER} input angle[8] a; qubit q; {prefix} rz(-a) q; rz(pi/8) q;");
+        let output = run(&source, &["-O2", "--decompose-rotations"]);
+        assert!(!output.contains("pi/8"), "{output}");
+        assert!(
+            output.contains("t q;") || output.contains("tdg q;"),
+            "{output}"
+        );
     }
 }

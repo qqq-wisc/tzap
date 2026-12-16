@@ -125,7 +125,7 @@ fn binary64_parts(r: &crate::symbolic_angle::Rational) -> Result<Vec<Angle>, Str
         } else {
             value
         };
-        if value == 0.0 {
+        if crate::symbolic_angle::binary64_is_zero(value.to_bits()) {
             break;
         }
         r -= crate::symbolic_angle::Rational::from_bits(value.to_bits()).to_big_rational();
@@ -139,7 +139,7 @@ pub(crate) fn sdk(circuit: &Circuit) -> Result<String, String> {
     for (index, gate) in circuit.gates.iter().enumerate() {
         exact_gate(gate, &mut out).map_err(|e| format!("gate {index}: {e}"))?;
     }
-    Ok(crate::qasm::serialize_numeric(&out))
+    crate::qasm::serialize_numeric(&out)
 }
 
 pub(crate) fn lossy(circuit: &Circuit) -> Result<NumericExport, String> {
@@ -165,7 +165,7 @@ pub(crate) fn lossy(circuit: &Circuit) -> Result<NumericExport, String> {
         }
     }
     Ok(NumericExport {
-        qasm: crate::qasm::serialize_numeric(&out),
+        qasm: crate::qasm::serialize_numeric(&out)?,
         uncertified_conversions: conversions,
     })
 }

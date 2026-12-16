@@ -20,7 +20,9 @@ from qiskit.circuit.library import (
     CXGate,
     CYGate,
     CZGate,
+    HamiltonianGate,
     HGate,
+    PauliEvolutionGate,
     PhaseGate,
     RXGate,
     RYGate,
@@ -31,6 +33,7 @@ from qiskit.circuit.library import (
     SXGate,
     TdgGate,
     TGate,
+    UnitaryGate,
     XGate,
     YGate,
     ZGate,
@@ -132,6 +135,13 @@ def _inline_definitions(dag: DAGCircuit, depth: int = 0) -> None:
             continue
         if getattr(node.op, "condition", None) is not None:
             continue  # rejected with a clear error during serialization
+        # These definitions can invoke numerical synthesis or product
+        # formulas, including inside an otherwise exact custom definition.
+        if isinstance(node.op, (PauliEvolutionGate, HamiltonianGate, UnitaryGate)):
+            raise TranspilerError(
+                f"tzap cannot inline {type(node.op).__name__} because its definition "
+                "may be approximate. Synthesize the gate explicitly first."
+            )
         try:
             definition = node.op.definition
         except Exception:  # noqa: BLE001 - opaque operations may raise
@@ -195,7 +205,12 @@ def _dag_to_qasm(dag: DAGCircuit) -> str:
         operands = ",".join(f"q[{index}]" for index in qubits)
         if name in ("rz", "rx", "ry", "p", "cp", "crx", "cry", "crz"):
             try:
-                angle = float(operation.params[0])
+                parameter = operation.params[0]
+                # Qiskit retains bindable names even in constant expressions
+                # such as x - x + 1, which float() accepts.
+                if getattr(parameter, "parameters", None):
+                    raise ValueError("unbound parameter")
+                angle = float(parameter)
             except (IndexError, TypeError, ValueError) as error:
                 raise TranspilerError(
                     f"tzap requires {name} angles to be bound real numbers"
@@ -320,8 +335,11 @@ class TzapPass(TransformationPass):
         }
 
     def run(self, dag: DAGCircuit) -> DAGCircuit:
+        # Inlining a composite operation adds its phase to the DAG.
+        outer_phase = dag.global_phase
         source_qasm = _dag_to_qasm(dag)
         original = dag_to_circuit(dag, copy_operations=False)
+        original.global_phase = outer_phase
         result = optimize_qasm(source_qasm, **self._options)
         rebuilt = _rebuild_on_original_bits(original, sdk_qasm(result.qasm))
         return circuit_to_dag(rebuilt, copy_operations=False)
@@ -333,7 +351,14 @@ def optimize(circuit: QuantumCircuit, **options: Any) -> QuantumCircuit:
     The result equals ``circuit`` only up to global phase; see ``TzapPass``.
     """
 
-    return PassManager([TzapPass(**options)]).run(circuit)
+    optimized = PassManager([TzapPass(**options)]).run(circuit)
+    if circuit.layout is not None:
+        # A new PassManager starts without the previous layout. The pass
+        # preserves physical bit positions, so the original mapping still applies.
+        result = circuit.copy_empty_like()
+        result.data = optimized.data
+        return result
+    return optimized
 
 
 __all__ = ["TzapPass", "optimize"]

@@ -285,10 +285,10 @@ fn ascii_limits_and_identity_are_explicit() {
 
 #[test]
 fn ascii_cx_with_t_on_each_wire_aligns_all_connectors() {
-    let input = crate::circuit::Circuit {
-        num_qubits: 2,
-        num_cbits: 0,
-        gates: vec![
+    let input = crate::circuit::Circuit::from_gates(
+        2,
+        0,
+        vec![
             Gate::cnot {
                 control: 0,
                 target: 1,
@@ -296,7 +296,8 @@ fn ascii_cx_with_t_on_each_wire_aligns_all_connectors() {
             Gate::t(0),
             Gate::t(1),
         ],
-    };
+    )
+    .unwrap();
     let drawing = to_pbc(&input, None).unwrap().to_ascii().unwrap();
     let rows: Vec<_> = drawing.lines().collect();
     let joint_axis = rows[1].rfind('Z').unwrap();

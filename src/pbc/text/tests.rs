@@ -144,11 +144,8 @@ fn exported_programs_match_exact_unitaries_for_every_clifford_pair() {
     use crate::semantics::test_support::assert_equivalent;
     for a in clifford_alphabet() {
         for b in clifford_alphabet() {
-            let input = Circuit {
-                num_qubits: 2,
-                num_cbits: 0,
-                gates: vec![a.clone(), Gate::t(0), b, Gate::tdg(1)],
-            };
+            let input =
+                Circuit::from_gates(2, 0, vec![a.clone(), Gate::t(0), b, Gate::tdg(1)]).unwrap();
             let text = to_pbc(&input, None).unwrap().to_text().unwrap();
             assert_equivalent(&input, &read_text(&text));
         }
@@ -160,16 +157,17 @@ fn exported_programs_preserve_exact_partial_readout_channels() {
     use crate::semantics::channel::{ChannelLimits, circuit_channel, pbc_channel};
     for gate in clifford_alphabet() {
         for q in 0..2 {
-            let input = Circuit {
-                num_qubits: 2,
-                num_cbits: 2,
-                gates: vec![
+            let input = Circuit::from_gates(
+                2,
+                2,
+                vec![
                     Gate::h(0),
                     Gate::t(0),
                     gate.clone(),
                     Gate::measure { qubit: q, cbit: 1 },
                 ],
-            };
+            )
+            .unwrap();
             let text = to_pbc(&input, None).unwrap().to_text().unwrap();
             let actual = read_text(&text);
             assert_eq!(actual.output_frame().len(), 2);
@@ -201,10 +199,10 @@ fn assert_full_export(input: &Circuit, initial: &[bool]) {
 fn export_preserves_full_readout_channel_for_every_clifford_pair() {
     for a in clifford_alphabet() {
         for b in clifford_alphabet() {
-            let input = Circuit {
-                num_qubits: 2,
-                num_cbits: 3,
-                gates: vec![
+            let input = Circuit::from_gates(
+                2,
+                3,
+                vec![
                     a.clone(),
                     Gate::t(0),
                     b,
@@ -212,7 +210,8 @@ fn export_preserves_full_readout_channel_for_every_clifford_pair() {
                     Gate::measure { qubit: 0, cbit: 1 },
                     Gate::measure { qubit: 1, cbit: 0 },
                 ],
-            };
+            )
+            .unwrap();
             assert_full_export(&input, &[false, true, true]);
         }
     }
@@ -233,10 +232,10 @@ fn export_preserves_native_gates_and_overwritten_registers() {
         },
     ] {
         for overwrite in [false, true] {
-            let input = Circuit {
-                num_qubits: 3,
-                num_cbits: 3,
-                gates: vec![
+            let input = Circuit::from_gates(
+                3,
+                3,
+                vec![
                     Gate::h(0),
                     Gate::s(0),
                     Gate::x(2),
@@ -250,7 +249,8 @@ fn export_preserves_native_gates_and_overwritten_registers() {
                         cbit: if overwrite { 0 } else { 1 },
                     },
                 ],
-            };
+            )
+            .unwrap();
             assert_full_export(&input, &[true, false, true]);
         }
     }
@@ -259,11 +259,8 @@ fn export_preserves_native_gates_and_overwritten_registers() {
 #[test]
 fn classical_projection_distinguishes_readout_axes_but_discards_output_frame() {
     use crate::semantics::channel::{ChannelLimits, circuit_channel, pbc_channel};
-    let input = Circuit {
-        num_qubits: 1,
-        num_cbits: 1,
-        gates: vec![Gate::h(0), Gate::measure { qubit: 0, cbit: 0 }],
-    };
+    let input =
+        Circuit::from_gates(1, 1, vec![Gate::h(0), Gate::measure { qubit: 0, cbit: 0 }]).unwrap();
     let limits = ChannelLimits::default();
     let expected = circuit_channel(&input, &[false], limits).unwrap();
     let correct = pbc_channel(
@@ -290,10 +287,10 @@ fn classical_projection_distinguishes_readout_axes_but_discards_output_frame() {
 #[test]
 fn export_preserves_partial_and_absent_readout_channels() {
     for measurements in [vec![], vec![Gate::measure { qubit: 1, cbit: 0 }]] {
-        let mut input = Circuit {
-            num_qubits: 2,
-            num_cbits: 2,
-            gates: vec![
+        let mut input = Circuit::from_gates(
+            2,
+            2,
+            vec![
                 Gate::h(0),
                 Gate::t(0),
                 Gate::cnot {
@@ -301,7 +298,8 @@ fn export_preserves_partial_and_absent_readout_channels() {
                     target: 1,
                 },
             ],
-        };
+        )
+        .unwrap();
         input.gates.extend(measurements);
         assert_full_export(&input, &[true, false]);
     }
@@ -357,11 +355,8 @@ fn angles_are_integer_multiples_modulo_global_phase() {
 
 #[test]
 fn full_readout_keeps_output_frame_and_quantum_outputs() {
-    let c = Circuit {
-        num_qubits: 1,
-        num_cbits: 1,
-        gates: vec![Gate::h(0), Gate::measure { qubit: 0, cbit: 0 }],
-    };
+    let c =
+        Circuit::from_gates(1, 1, vec![Gate::h(0), Gate::measure { qubit: 0, cbit: 0 }]).unwrap();
     let p = to_pbc(&c, None).unwrap();
     assert_eq!(
         p.to_text().unwrap(),
@@ -376,10 +371,10 @@ fn all_clifford_gates_export_as_frame_and_empty_program() {
         PbcCircuit::new(0, 2).to_text().unwrap(),
         "pbc 0.1\nqubits 0\nregisters 2\n"
     );
-    let c = Circuit {
-        num_qubits: 2,
-        num_cbits: 0,
-        gates: vec![
+    let c = Circuit::from_gates(
+        2,
+        0,
+        vec![
             Gate::h(0),
             Gate::x(1),
             Gate::z(0),
@@ -394,7 +389,8 @@ fn all_clifford_gates_export_as_frame_and_empty_program() {
                 target: 1,
             },
         ],
-    };
+    )
+    .unwrap();
     assert_eq!(
         to_pbc(&c, None).unwrap().to_text().unwrap(),
         "pbc 0.1\nqubits 2\nregisters 0\nf X0 -1 Y0 Z1\nf X1 -1 Z0 X1\nf Z0 -1 X0 Z1\nf Z1 -1 Z1\n"
@@ -439,6 +435,7 @@ fn text_budget_covers_operations_and_output_frame_together() {
     let mut p = PbcCircuit::new(1, 0);
     let z = p.z(0).unwrap();
     p.rotate(z, PauliAngle::new(1)).unwrap();
+    p.push_output_clifford(Gate::h(0)).unwrap();
     assert_eq!(
         p.to_text_with(TextOptions {
             max_expansion_cells: 8,
@@ -449,7 +446,7 @@ fn text_budget_covers_operations_and_output_frame_together() {
         p.to_text_with(TextOptions {
             max_expansion_cells: 9,
         }),
-        Ok("pbc 0.1\nqubits 1\nregisters 0\nr 1 1 Z0\n".into())
+        Ok("pbc 0.1\nqubits 1\nregisters 0\nr 1 1 Z0\nf X0 1 Z0\nf Z0 1 X0\n".into())
     );
 }
 
@@ -464,11 +461,7 @@ fn seeded_export_fuzz_preserves_exact_channels() {
         let mut rng = StdRng::seed_from_u64(0x5042_4354_0000 + case);
         let n = 1 + (case % 3) as usize;
         let cbits = 1 + (case / 3 % 3) as usize;
-        let mut input = Circuit {
-            num_qubits: n,
-            num_cbits: cbits,
-            gates: vec![],
-        };
+        let mut input = Circuit::with_cbits(n, cbits);
         for _ in 0..rng.gen_range(3..=12) {
             let mut q: Vec<u32> = (0..n as u32).collect();
             q.shuffle(&mut rng);
@@ -586,14 +579,35 @@ fn mid_circuit_examples_export_exactly() {
         ),
     ];
     for (n, gates, expected) in cases {
-        let input = Circuit {
-            num_qubits: n,
-            num_cbits: 2,
-            gates,
-        };
+        let input = Circuit::from_gates(n, 2, gates).unwrap();
         assert_eq!(to_pbc(&input, None).unwrap().to_text().unwrap(), expected);
         for initial in [[false, false], [true, false], [false, true], [true, true]] {
             assert_full_export(&input, &initial);
         }
     }
+}
+
+#[test]
+fn idle_frame_rows_do_not_spend_the_export_budget() {
+    let mut c = PbcCircuit::new(16384, 0);
+    assert!(
+        c.to_text_with(TextOptions {
+            max_expansion_cells: 0
+        })
+        .is_ok()
+    );
+    let z = c.z(42).unwrap();
+    c.rotate(z, PauliAngle::new(1)).unwrap();
+    assert!(
+        c.to_text_with(TextOptions {
+            max_expansion_cells: 3
+        })
+        .is_ok()
+    );
+    assert_eq!(
+        c.to_text_with(TextOptions {
+            max_expansion_cells: 2
+        }),
+        Err(PbcError::ExpansionLimit)
+    );
 }

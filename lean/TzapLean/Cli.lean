@@ -58,8 +58,8 @@ def unsupportedPass (name : String) : Bool :=
 
 /-- Parse a comma-separated pass list. -/
 def parsePassList (list : String) : IO (List PassName) := do
-  let names := (list.splitOn ",").map (·.trimAscii.toString) |>.filter (· ≠ "")
-  if names.isEmpty then
+  let names := (list.splitOn ",").map (·.trimAscii.toString)
+  if names.any String.isEmpty then
     argError "--passes requires at least one pass name (e.g. --passes CancelGates,SuperOpt)"
   names.mapM fun name =>
     match PassName.parse name with
@@ -133,6 +133,7 @@ partial def parseArgs (args : List String) : IO Opts := do
   let mut decomposeCcx := false
   let mut decomposeCz := false
   let mut superoptGates : SuperOptGates := .auto
+  let mut basisGiven := false
   let mut soQubits : Option Nat := none
   let mut soWindow : Option Nat := none
   let mut soEntries : Option Nat := none
@@ -147,12 +148,15 @@ partial def parseArgs (args : List String) : IO Opts := do
     | "-I" | "--include-path" =>
         i := i + 1
         let some path := args[i]? | argError s!"{arg} requires an include directory"
+        if path.isEmpty || path.startsWith "-" then argError s!"{arg} requires an include directory"
         includePaths := includePaths.push path
     | "--verbose" => verbose := true
     | "--decompose-ccx" => decomposeCcx := true
     | "--decompose-cz" => decomposeCz := true
     | "--superopt-gates" =>
         i := i + 1
+        if basisGiven then argError "--superopt-gates specified twice"
+        basisGiven := true
         let some raw := args[i]? |
           argError "--superopt-gates requires auto, base, or a comma-separated gate list"
         superoptGates ← match SuperOptGates.parse raw with
@@ -163,10 +167,11 @@ partial def parseArgs (args : List String) : IO Opts := do
         let some first := args[i]? |
           argError "--passes requires a comma-separated list of pass names \
                     (e.g. --passes CancelGates,SuperOpt)"
+        if passes.isSome then argError "--passes specified twice"
         let mut list := first
         -- Rust allows a space-separated continuation, so `--passes A, B` works.
         while (args[i + 1]?.map looksLikePassFragment).getD false do
-          list := list ++ "," ++ args[i + 1]!
+          list := list ++ (if list.trimAscii.toString.endsWith "," then "" else ",") ++ args[i + 1]!
           i := i + 1
         passes := some (← parsePassList list)
     | "--seed" =>
@@ -180,6 +185,8 @@ partial def parseArgs (args : List String) : IO Opts := do
     | "-o" =>
         i := i + 1
         let some p := args[i]? | argError "-o requires an output file path"
+        if p.isEmpty || p.startsWith "-" then argError "-o requires an output file path"
+        if outputPath.isSome then argError "output specified twice"
         outputPath := some p
     -- Hidden: not listed in --help, for experimenting with SuperOpt's bounds.
     | "--superopt-qubits" =>
@@ -199,7 +206,11 @@ partial def parseArgs (args : List String) : IO Opts := do
         else if arg.startsWith "-" then
           argError s!"unknown flag '{arg}'. Run `tzap-lean --help` for the list of valid options"
         else if inputPath.isNone then inputPath := some arg
-        else if outputPath.isNone then outputPath := some arg
+        else if outputPath.isNone then
+          if arg.isEmpty then argError "empty output path"
+          if passes.isSome || basisGiven then
+            argError "use -o for the output file after --passes or --superopt-gates"
+          outputPath := some arg
         else
           argError s!"unexpected extra argument '{arg}' — tzap-lean takes at most \
                       <input.qasm> and [output.qasm]"
@@ -209,8 +220,8 @@ partial def parseArgs (args : List String) : IO Opts := do
               Usage: tzap-lean <input.qasm> [-o output.qasm] [-O1|-O2|-O3] \
               [--passes <list>] [--fixpoint]\n  \
               Run `tzap-lean --help` for the full option list."
-  if level.isSome && (passes.isSome || fixpoint) then
-    argError "-O1, -O2 and -O3 cannot be combined with --passes or --fixpoint"
+  if level.isSome && (passes.isSome || (fixpoint && level == some .O2)) then
+    argError "-O2 cannot be combined with --fixpoint. All levels conflict with --passes"
   if passes.isSome && (decomposeCcx || decomposeCz) then
     argError "--passes cannot be combined with --decompose-ccx or --decompose-cz"
   return { inputPath := inPath, outputPath, includePaths, inlineCustomGates,
@@ -230,8 +241,8 @@ def main (argv : List String) : IO UInt32 := do
   let t0 ← IO.monoNanosNow
   let opts ← parseArgs argv
   if opts.options.verbose then IO.eprintln "\x1b[1m⚡️ tzap-lean\x1b[0m"
-  let (source, report) ← try
-      Program.optimizeFile opts.inputPath opts.includePaths opts.inlineCustomGates opts.options
+  let (_, report) ← try
+      Program.optimizeFile opts.inputPath opts.includePaths opts.inlineCustomGates opts.options opts.outputPath
     catch e => argError s!"{opts.inputPath}: {e}"
   let t1 ← IO.monoNanosNow
   IO.eprintln s!"  \x1b[1mResult\x1b[0m  ({fmtSecs (t1 - t0)}s)"
@@ -242,15 +253,7 @@ def main (argv : List String) : IO UInt32 := do
     IO.eprintln (resultRow "Rz" report.baseline.rz report.output.rz)
   IO.eprintln (resultRow "Depth" report.baseline.depth report.output.depth)
   IO.eprintln ""
-  match opts.outputPath with
-  | none => pure ()
-  | some p => do
-      try
-        IO.FS.writeFile p source
-        IO.eprintln s!"  wrote {p}"
-      catch e => do
-        IO.eprintln s!"Error writing {p}: {e}"
-        IO.Process.exit 1
+  if let some p := opts.outputPath then IO.eprintln s!"  wrote {p}"
   return 0
 
 end Cli

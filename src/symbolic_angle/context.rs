@@ -369,7 +369,12 @@ impl AngleContext {
                 return Err(Error::Limit(Resource::Nodes));
             }
         }
-        let node = Arc::new(Node { kind, hash, meta });
+        let node = Arc::new(Node {
+            kind,
+            hash,
+            meta,
+            qasm_source: None,
+        });
         self.nodes
             .entry(hash)
             .or_default()

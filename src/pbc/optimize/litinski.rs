@@ -103,7 +103,7 @@ impl Optimizer<'_> {
     /// them apart, since commuting it past either changes that axis. Each
     /// rotation's level is the largest `level + [is T]` among the earlier
     /// rotations it anticommutes with; the depth is the largest T level + 1.
-    pub(super) fn t_depth(&self, items: &[Item]) -> usize {
+    pub(super) fn t_depth(&self, items: &[Item], operations: &[PbcOp]) -> usize {
         let mut total = 0;
         // Bucket v holds the rotations with `level + [is T]` = v, and the
         // union of their signatures.
@@ -139,8 +139,11 @@ impl Optimizer<'_> {
                         top[b] = top[b].max(value + 1);
                     }
                 }
-                Item::Barrier { .. } => {
+                Item::Barrier { op, .. } => {
                     total += depth;
+                    if let PbcOp::ConditionalRotate { angle, .. } = operations[op] {
+                        total += usize::from(angle.eighths() % 2 == 1);
+                    }
                     depth = 0;
                     buckets.clear();
                     top = [0; 64];

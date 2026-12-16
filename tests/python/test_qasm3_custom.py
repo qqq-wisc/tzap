@@ -67,12 +67,32 @@ def test_inline_and_include_options(tmp_path):
     _equivalent(source.replace('include "pair.inc";', body), out)
 
 
-def test_internal_definition_is_the_emitted_one():
+def test_standard_gate_definition_is_rejected():
     source = HEADER + "gate x a { h a; } qubit q; x q; x q; x q;"
-    with pytest.warns(UserWarning, match="line 2.*'x'"):
-        out = tzap.optimize_qasm(source).qasm
-    assert "gate x" not in out
-    _equivalent(HEADER + "qubit q; x q;", out)
+    with pytest.raises(tzap.QasmError, match="line 2.*'x'"):
+        tzap.optimize_qasm(source)
+
+
+@pytest.mark.parametrize(
+    "options", [{}, {"inline_custom_gates": True}, {"to_clifford_t": True}]
+)
+def test_local_ccz_and_cu1_have_their_declared_meaning(options):
+    source = (
+        HEADER
+        + "gate ccz a,b,c { x a; } gate cu1(t0) a,b { x b; } "
+        + "qubit[3] q; ccz q[0],q[1],q[2]; cu1(pi) q[1],q[2];"
+    )
+    _equivalent(source, tzap.optimize_qasm(source, **options).qasm)
+
+
+def test_inlining_cannot_amplify_rounding_of_gate_arguments():
+    source = (
+        HEADER
+        + "gate amp(a) b { rz(65536*(65536*(65536*(64*a)))) b; } "
+        + "qubit q; h q; amp(0.1+0.2) q; amp(-0.3) q; h q;"
+    )
+    # The two binary64 rotations differ by one radian after scaling.
+    _equivalent(source, tzap.optimize_qasm(source, inline_custom_gates=True).qasm)
 
 
 @pytest.mark.parametrize("passes", [None, ["PhaseFoldRand"], ["PhaseFoldPauli"]])

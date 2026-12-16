@@ -169,6 +169,9 @@ pub fn cache_entries() -> Vec<CacheEntry> {
         .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "bin"))
         .filter_map(|entry| {
             let bytes = entry.metadata().ok().filter(|m| m.is_file())?.len();
+            if !murm::is_cache_file(&entry.path()) {
+                return None;
+            }
             Some(CacheEntry {
                 path: entry.path(),
                 bytes,
@@ -492,7 +495,7 @@ impl SuperOpt {
         // touches without scanning them all; `gates_by_qubit` is the full
         // per-qubit gate history that window closure consults.
         let mut arena = WindowArena::default();
-        let mut windows_by_qubit: Vec<Vec<Registration>> = vec![Vec::new(); circuit.num_qubits];
+        let mut windows_by_qubit: Vec<Vec<Registration>> = vec![Vec::new(); circuit.num_qubits()];
         let mut gates_by_qubit: Vec<Vec<usize>> = gates_per_qubit
             .iter()
             .map(|&count| Vec::with_capacity(count))
@@ -764,14 +767,14 @@ impl Pass for SuperOpt {
 /// this walk already visits every gate and every operand, so the counts are
 /// free.
 fn validate_circuit(circuit: &Circuit) -> Result<Vec<usize>, SuperOptError> {
-    let mut gates_per_qubit = vec![0usize; circuit.num_qubits];
+    let mut gates_per_qubit = vec![0usize; circuit.num_qubits()];
     for (gate_index, gate) in circuit.gates.iter().enumerate() {
         for qubit in unique_qubits(gate) {
-            if qubit as usize >= circuit.num_qubits {
+            if qubit as usize >= circuit.num_qubits() {
                 return Err(SuperOptError::InvalidQubit {
                     gate_index,
                     qubit,
-                    num_qubits: circuit.num_qubits,
+                    num_qubits: circuit.num_qubits(),
                 });
             }
             gates_per_qubit[qubit as usize] += 1;

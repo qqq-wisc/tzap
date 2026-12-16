@@ -78,7 +78,7 @@ fn every_pass_preserves_both_branch_unitaries() {
 
 #[test]
 fn seeded_rewrite_round_trips() {
-    let mut rng = StdRng::seed_from_u64(0x3_1_0001);
+    let mut rng = StdRng::seed_from_u64(0x0031_0001);
     let gates = [
         "t b;",
         "tdg c;",
@@ -144,7 +144,7 @@ fn runtime_indices_and_aliases_do_not_create_independent_wires() {
     let source = "qubit[2] q; let alias = q[1]; x q[1]; z alias; x q[1];";
     let p = parse(source).unwrap();
     let region = p.regions().next().unwrap();
-    assert_eq!(region.num_qubits, 1);
+    assert_eq!(region.num_qubits(), 1);
     assert_eq!(region.gates(), [Gate::x(0), Gate::z(0), Gate::x(0)]);
 }
 
@@ -194,7 +194,7 @@ fn measured_blocks_preserve_full_channel_for_every_initial_store() {
         let p = parse(body).unwrap();
         assert_eq!(p.regions.len(), 1);
         let r = &p.regions[0];
-        assert_eq!(r.circuit.num_cbits, 2);
+        assert_eq!(r.circuit.num_cbits(), 2);
         let mut out = Circuit::with_cbits(2, 4);
         let mut addresses = vec![];
         for gate in r.circuit.gates() {

@@ -57,6 +57,87 @@ fn assert_clear_error(out: &Output, context: &str) -> String {
 // ---------------------------------------------------------------------
 
 #[test]
+fn drawing_cannot_overwrite_the_circuit_through_an_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    write_qasm(dir.path(), "in.qasm", TRIVIAL_QASM);
+    fs::create_dir(dir.path().join("sub")).unwrap();
+    let run = |svg: &str| {
+        tzap()
+            .current_dir(dir.path())
+            .args(["in.qasm", "-O1", "-o", "out.qasm", "--visualize-pbc", svg])
+            .output()
+            .unwrap()
+    };
+    let output = dir.path().join("out.qasm");
+    assert!(
+        assert_clear_error(&run("sub/../out.qasm"), "missing alias").contains("different files")
+    );
+    assert!(!output.exists());
+    assert!(assert_clear_error(&run("-"), "drawing to stdout").contains("--visualize-pbc"));
+    assert!(!dir.path().join("-").exists());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("out.qasm", dir.path().join("dangling.svg")).unwrap();
+        assert!(
+            assert_clear_error(&run("dangling.svg"), "dangling symlink")
+                .contains("different files")
+        );
+        assert!(fs::read_to_string(&output).unwrap().starts_with("OPENQASM"));
+    }
+    fs::write(&output, "sentinel").unwrap();
+    fs::hard_link(&output, dir.path().join("linked.svg")).unwrap();
+    assert!(assert_clear_error(&run("linked.svg"), "hard links").contains("different files"));
+    assert_eq!(fs::read_to_string(output).unwrap(), "sentinel");
+}
+
+#[test]
+fn drawing_cannot_replace_the_input_even_through_a_hardlink() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_qasm(dir.path(), "in.qasm", TRIVIAL_QASM);
+    let linked = dir.path().join("drawing.svg");
+    fs::hard_link(&input, &linked).unwrap();
+    for svg in [&input, &linked] {
+        let out = tzap()
+            .arg(&input)
+            .args(["-O1", "--visualize-pbc"])
+            .arg(svg)
+            .output()
+            .unwrap();
+        assert!(assert_clear_error(&out, "drawing over input").contains("input circuit"));
+        assert_eq!(fs::read_to_string(&input).unwrap(), TRIVIAL_QASM);
+    }
+    let out = tzap()
+        .stdin(fs::File::open(&input).unwrap())
+        .args(["-", "-O1", "--visualize-pbc"])
+        .arg(&linked)
+        .output()
+        .unwrap();
+    assert!(assert_clear_error(&out, "drawing over redirected input").contains("input circuit"));
+    assert_eq!(fs::read_to_string(&input).unwrap(), TRIVIAL_QASM);
+
+    // Replacing the input with optimized QASM is still allowed.
+    let out = tzap()
+        .arg(&input)
+        .args(["-O1", "-o"])
+        .arg(&input)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(fs::read_to_string(input).unwrap().contains("h q[0];"));
+}
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_arguments_are_reported_without_panicking() {
+    use std::os::unix::ffi::OsStrExt;
+    let out = tzap()
+        .arg(std::ffi::OsStr::from_bytes(b"bad\x80"))
+        .output()
+        .unwrap();
+    assert!(assert_clear_error(&out, "invalid argument encoding").contains("UTF-8"));
+}
+
+#[test]
 fn missing_input_file() {
     let out = tzap_run(&["does-not-exist.qasm"]);
     let stderr = assert_clear_error(&out, "missing input file");
@@ -712,6 +793,33 @@ fn passes_empty_list_is_rejected() {
 }
 
 #[test]
+fn pass_continuations_cannot_turn_typos_into_output_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    write_qasm(dir.path(), "in.qasm", TRIVIAL_QASM);
+    let sentinel = dir.path().join("PhazeFoldRand");
+    fs::write(&sentinel, "sentinel").unwrap();
+    let run = |args: &[&str]| {
+        tzap()
+            .current_dir(dir.path())
+            .args(["in.qasm", "--passes"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let out = run(&["CancelGates", "PhazeFoldRand"]);
+    assert!(assert_clear_error(&out, "typo without comma").contains("--passes"));
+    let out = run(&["CancelGates,", "PhazeFoldRand"]);
+    assert!(assert_clear_error(&out, "typo").contains("Unknown pass 'PhazeFoldRand'"));
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "sentinel");
+    assert_clear_error(&run(&["CancelGates,", "-q"]), "missing pass");
+    // Previously accepted lists must not start overwriting files either.
+    assert!(run(&["CancelGates", "ToPbc"]).status.success());
+    assert!(!dir.path().join("ToPbc").exists());
+    assert!(run(&["CancelGates,", "PhaseFoldRand"]).status.success());
+    assert!(!dir.path().join("PhaseFoldRand").exists());
+}
+
+#[test]
 fn passes_unknown_name_lists_valid_names() {
     let dir = tempfile::tempdir().unwrap();
     let input = write_qasm(dir.path(), "in.qasm", TRIVIAL_QASM);
@@ -1028,4 +1136,105 @@ fn degenerate_but_valid_qasm_succeeds() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("missing ';'"), "got: {stderr}");
+}
+
+#[test]
+fn duplicate_outputs_do_not_replace_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = write_qasm(dir.path(), "in.qasm", TRIVIAL_QASM);
+    for args in [
+        &["other", "-o", "in.qasm"][..],
+        &["-o", "other", "-o", "in.qasm"],
+        &["--visualize-pbc", "other", "--visualize-pbc", "second"],
+    ] {
+        let out = tzap()
+            .current_dir(dir.path())
+            .arg("in.qasm")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_clear_error(&out, "duplicate output");
+        assert_eq!(fs::read_to_string(&input).unwrap(), TRIVIAL_QASM);
+        assert!(!dir.path().join("other").exists());
+        assert!(!dir.path().join("second").exists());
+    }
+}
+
+#[test]
+fn resolved_nested_libraries_are_protected_before_any_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_qasm(
+        dir.path(),
+        "in.qasm",
+        r#"OPENQASM 2.0; include "qelib1.inc"; include "outer.inc"; qreg q[1]; mygate q[0];"#,
+    );
+    write_qasm(dir.path(), "outer.inc", r#"include "inner.inc";"#);
+    let text = "gate mygate a { t a; }";
+    let inner = write_qasm(dir.path(), "inner.inc", text);
+    for flag in ["--visualize-pbc", "-o"] {
+        let out = tzap()
+            .current_dir(dir.path())
+            .args(["in.qasm", "-O1", flag, "inner.inc"])
+            .output()
+            .unwrap();
+        assert!(assert_clear_error(&out, "included file").contains("included file"));
+        assert_eq!(fs::read_to_string(&inner).unwrap(), text);
+    }
+}
+
+#[test]
+fn parallel_synthesis_errors_keep_the_stage_gate_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = r#"OPENQASM 2.0; include "qelib1.inc"; qreg q[2];
+        t q[0]; h q[1]; t q[1]; h q[0]; rz(0.252) q[0];"#;
+    let input = write_qasm(dir.path(), "in.qasm", source);
+    let output = tzap()
+        .arg(input)
+        .args([
+            "--epsilon",
+            "1e-95",
+            "--passes",
+            "DecomposeRotations",
+            "--parallel",
+        ])
+        .output()
+        .unwrap();
+    assert!(assert_clear_error(&output, source).contains("gate 4,"));
+}
+
+#[test]
+fn split_basis_lists_cannot_overwrite_positional_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for path in [",z", "z", "in.qasm"] {
+        write_qasm(dir.path(), path, TRIVIAL_QASM);
+    }
+    for fragment in [",z", "z"] {
+        for args in [
+            ["in.qasm", "--superopt-gates", "x", fragment],
+            ["--superopt-gates", "x", fragment, "in.qasm"],
+        ] {
+            let result = tzap().current_dir(dir.path()).args(args).output().unwrap();
+            assert_clear_error(&result, "split basis list");
+            for path in ["in.qasm", fragment] {
+                assert_eq!(
+                    fs::read_to_string(dir.path().join(path)).unwrap(),
+                    TRIVIAL_QASM
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_pass_lists_and_repeated_basis_are_rejected() {
+    for flags in [
+        &["--passes", ",CancelGates"][..],
+        &["--passes", "CancelGates, ,PhaseFoldRand"],
+        &["--superopt-gates", "cz", "--superopt-gates", "base"],
+    ] {
+        let mut args = vec!["-"];
+        args.extend_from_slice(flags);
+        let out = tzap_run(&args);
+        assert!(assert_clear_error(&out, flags[0]).contains(flags[0]));
+    }
 }

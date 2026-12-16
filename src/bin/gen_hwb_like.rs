@@ -64,7 +64,7 @@ mod tests {
     #[test]
     fn each_stage_emits_the_five_gate_rq3_pattern() {
         let circuit = generate(4, 7);
-        assert_eq!(circuit.num_qubits, 4);
+        assert_eq!(circuit.num_qubits(), 4);
         assert_eq!(circuit.gates().len(), 35);
         assert!(matches!(circuit.gates()[0], Gate::h(1)));
         assert!(matches!(circuit.gates()[5], Gate::h(2)));

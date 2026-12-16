@@ -100,11 +100,7 @@ fn sparse_materialization_matches_dense_random_shared_dags() {
 #[test]
 fn late_sparse_leaf_export_is_independent_of_arena_prefix_and_width() {
     for n in [1, 100, 10_000, 100_000] {
-        let circuit = Circuit {
-            num_qubits: n,
-            num_cbits: 0,
-            gates: vec![Gate::t((n - 1) as u32)],
-        };
+        let circuit = Circuit::from_gates(n, 0, vec![Gate::t((n - 1) as u32)]).unwrap();
         let pbc = to_pbc(&circuit, None).unwrap();
         let root = pbc.operations()[0].axis().as_ref();
         let stats = pbc
@@ -253,11 +249,7 @@ fn benchmark_sparse_materialization() {
             },
             7,
         );
-        let input = Circuit {
-            num_qubits: n,
-            num_cbits: 0,
-            gates: vec![Gate::t((n - 1) as u32)],
-        };
+        let input = Circuit::from_gates(n, 0, vec![Gate::t((n - 1) as u32)]).unwrap();
         let pbc = to_pbc(&input, None).unwrap();
         let export = median(
             || {
@@ -284,11 +276,7 @@ fn benchmark_sparse_materialization() {
                 }
             })
             .collect();
-        let input = Circuit {
-            num_qubits: 32,
-            num_cbits: 0,
-            gates,
-        };
+        let input = Circuit::from_gates(32, 0, gates).unwrap();
         let converted = to_pbc(&input, None).unwrap();
         let bytes = converted.to_text().unwrap().len();
         let roots: Vec<_> = converted

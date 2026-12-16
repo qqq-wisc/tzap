@@ -222,6 +222,7 @@ fn colliding_atom_hashes_do_not_merge_distinct_values() {
         panic!()
     };
     let collision = Angle(Value::Shared(Arc::new(Node {
+        qasm_source: None,
         kind: nb.kind.clone(),
         hash: na.hash,
         meta: nb.meta,

@@ -55,7 +55,7 @@ impl Pass for DecomposeToffoli {
         "Toffoli decomposition"
     }
     fn run(&self, circuit: &Circuit) -> Circuit {
-        let mut output = Circuit::with_cbits(circuit.num_qubits, circuit.num_cbits);
+        let mut output = circuit.empty_like();
         for gate in &circuit.gates {
             match gate {
                 Gate::ccx {
@@ -165,7 +165,7 @@ impl Pass for DecomposeCz {
     }
 
     fn run(&self, circuit: &Circuit) -> Circuit {
-        let mut output = Circuit::with_cbits(circuit.num_qubits, circuit.num_cbits);
+        let mut output = circuit.empty_like();
         for gate in &circuit.gates {
             match gate {
                 Gate::cz { control, target } => {
@@ -227,25 +227,23 @@ impl DecomposeRotations {
     /// Certified approximate synthesis. Epsilon bounds projective spectral
     /// error per input gate, including target conversion and reduction.
     pub fn try_run(&self, circuit: &Circuit) -> Result<Circuit, SynthesisError> {
+        self.try_run_at(circuit, 0)
+    }
+
+    pub(crate) fn try_run_at(
+        &self,
+        circuit: &Circuit,
+        offset: usize,
+    ) -> Result<Circuit, SynthesisError> {
         let epsilon = self.epsilon;
         if !epsilon.is_finite() || epsilon <= 0.0 {
             return Err(SynthesisError(
                 "rotation synthesis epsilon must be positive and finite".into(),
             ));
         }
-        for (index, gate) in circuit.gates.iter().enumerate() {
-            let (len, mut operands) = crate::circuit::qubit_operands(gate);
-            let operands = &mut operands[..len];
-            operands.sort_unstable();
-            if operands.iter().any(|q| *q as usize >= circuit.num_qubits)
-                || operands.windows(2).any(|pair| pair[0] == pair[1])
-                || matches!(gate, Gate::measure { cbit, .. } if *cbit as usize >= circuit.num_cbits)
-            {
-                return Err(SynthesisError(format!(
-                    "gate {index}: invalid circuit operand"
-                )));
-            }
-        }
+        circuit
+            .validate_operands_at(offset)
+            .map_err(SynthesisError)?;
         let _batch_guard = GRIDSYNTH_BATCH_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -256,6 +254,7 @@ impl DecomposeRotations {
             .iter()
             .enumerate()
             .map(|(index, gate)| {
+                let index = offset + index;
                 if gate.angle().is_some_and(|a| a.has_symbols()) {
                     return Ok(vec![gate.clone()]);
                 }
@@ -286,7 +285,7 @@ impl DecomposeRotations {
             })
             .collect();
 
-        let mut output = Circuit::with_cbits(circuit.num_qubits, circuit.num_cbits);
+        let mut output = circuit.empty_like();
         for gates in expanded? {
             for g in gates {
                 output.apply(g);
@@ -382,16 +381,13 @@ fn synthesize_controlled_rotation(
         } => (theta, *control, *target),
         _ => return Ok(None),
     };
-    // This is an explicitly requested approximation, verified against the
-    // entire original gate, not a tiny-angle deletion by an exact optimizer.
-    if synthesis::verify_controlled(gate, &[], epsilon).is_ok() {
-        let period = if matches!(gate, Gate::cp { .. }) {
-            crate::angle::RotationPeriod::TwoPi
-        } else {
-            crate::angle::RotationPeriod::FourPi
-        };
-        let exact_identity = angle.prove_identity(period) == crate::angle::Proof::Proven;
-        return Ok(Some((Vec::new(), !exact_identity)));
+    let period = if matches!(gate, Gate::cp { .. }) {
+        crate::angle::RotationPeriod::TwoPi
+    } else {
+        crate::angle::RotationPeriod::FourPi
+    };
+    if angle.prove_identity(period) == crate::angle::Proof::Proven {
+        return Ok(Some((Vec::new(), false)));
     }
     let exact_half = angle
         .checked_half()
@@ -412,6 +408,12 @@ fn synthesize_controlled_rotation(
         return Err(SynthesisError(
             "rotation synthesis epsilon underflows when split across terms".into(),
         ));
+    }
+    if approximate {
+        synthesis::check_epsilon(epsilon).map_err(|e| SynthesisError(e.to_string()))?;
+        if synthesis::verify_controlled(gate, &[], epsilon).is_ok() {
+            return Ok(Some((Vec::new(), true)));
+        }
     }
     let half = |q, scale| -> Result<Vec<Gate>, SynthesisError> {
         if let Some(a) = &exact_half {
@@ -505,6 +507,30 @@ mod tests {
     use super::*;
     use crate::unitary::circuits_equiv;
     use std::f64::consts::PI;
+
+    #[test]
+    fn controlled_exact_words_precede_approximation_and_use_the_original_epsilon() {
+        for name in ["crx", "cry", "crz", "cp"] {
+            let input = crate::qasm::parse(&format!("qreg q[2]; {name}(pi/2) q[0],q[1];")).unwrap();
+            for epsilon in [1.5, 1e-82] {
+                let out = DecomposeRotations { epsilon }.try_run(&input).unwrap();
+                assert!(!out.gates().is_empty());
+                assert!(circuits_equiv(&input, &out, 1e-12), "{name}");
+            }
+        }
+        let tiny = crate::qasm::parse("qreg q[2]; crx(1e-85) q[0],q[1];").unwrap();
+        assert!(
+            DecomposeRotations { epsilon: 1e-82 }
+                .try_run(&tiny)
+                .is_err()
+        );
+        let split = crate::qasm::parse("qreg q[2]; crz(1/7) q[0],q[1];").unwrap();
+        assert!(
+            DecomposeRotations { epsilon: 1e-80 }
+                .try_run(&split)
+                .is_ok()
+        );
+    }
 
     // --- Toffoli decomposition tests ---
 
@@ -639,7 +665,7 @@ mod tests {
 
         let dec = DecomposeToffoli.run(&c);
 
-        assert_eq!(dec.num_cbits, 1);
+        assert_eq!(dec.num_cbits(), 1);
         assert!(dec.has_measurement());
         assert!(matches!(dec.gates.first(), Some(Gate::reset(0))));
         assert!(matches!(
@@ -800,7 +826,7 @@ mod tests {
             dec.gates.last().unwrap(),
             Gate::measure { qubit: 2, cbit: 0 }
         ));
-        assert_eq!(dec.num_cbits, 1);
+        assert_eq!(dec.num_cbits(), 1);
     }
 
     // --- CZ decomposition tests ---
@@ -877,7 +903,7 @@ mod tests {
         });
         c.apply(Gate::measure { qubit: 1, cbit: 0 });
         let dec = DecomposeCz.run(&c);
-        assert_eq!(dec.num_cbits, 1);
+        assert_eq!(dec.num_cbits(), 1);
         assert!(dec.has_measurement());
         assert!(matches!(dec.gates[0], Gate::reset(0)));
         assert!(matches!(
@@ -916,7 +942,7 @@ mod tests {
         let c = Circuit::new(2);
         let dec = DecomposeCz.run(&c);
         assert!(dec.gates.is_empty());
-        assert_eq!(dec.num_qubits, 2);
+        assert_eq!(dec.num_qubits(), 2);
     }
 
     #[test]
@@ -1033,7 +1059,7 @@ mod tests {
                 .iter()
                 .any(|g| matches!(g, Gate::measure { qubit: 1, cbit: 0 }))
         );
-        assert_eq!(dec.num_cbits, 1);
+        assert_eq!(dec.num_cbits(), 1);
         assert!(dec.has_measurement());
     }
 
@@ -1182,8 +1208,8 @@ mod tests {
                                 .all(|gate| gate.kind().has_exact_matrix())
                         );
                         assert_eq!(
-                            (input.num_qubits, input.num_cbits),
-                            (output.num_qubits, output.num_cbits)
+                            (input.num_qubits(), input.num_cbits()),
+                            (output.num_qubits(), output.num_cbits())
                         );
                         let error = spectral_error(&input, &output);
                         assert!(

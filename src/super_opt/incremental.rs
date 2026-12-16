@@ -13,7 +13,7 @@ use super::unique_qubits;
 
 /// Gate indices per qubit; a multi-qubit gate appears in each operand's stream.
 fn qubit_streams(circuit: &Circuit) -> Vec<Vec<usize>> {
-    let mut streams = vec![Vec::new(); circuit.num_qubits];
+    let mut streams = vec![Vec::new(); circuit.num_qubits()];
     for (index, gate) in circuit.gates.iter().enumerate() {
         for qubit in unique_qubits(gate) {
             streams[qubit as usize].push(index);
@@ -31,7 +31,7 @@ pub(super) fn anchor_frontier(
     window_gates: usize,
 ) -> Option<Vec<bool>> {
     let prev = prev?;
-    if prev.num_qubits != circuit.num_qubits {
+    if prev.num_qubits() != circuit.num_qubits() {
         return None;
     }
 

@@ -16,6 +16,11 @@ class PennyLaneError(ValueError):
     """A PennyLane circuit cannot be represented safely by tzap."""
 
 
+# PennyLane chooses a concrete wrapper class when constructing an adjoint.
+with qml.QueuingManager.stop_recording():
+    _ADJOINT_TYPE = type(qml.adjoint(qml.S(0)))
+
+
 _SIMPLE_OPERATIONS = (
     (qml.PauliX, "x"),
     (qml.Hadamard, "h"),
@@ -77,10 +82,12 @@ def _operation_name(operation) -> str:
             "tzap does not support dynamic circuits with classical feed-forward"
         )
 
-    if isinstance(operation, qml.ops.op_math.Adjoint):
-        if isinstance(operation.base, qml.S):
+    # Subclasses can replace compute_matrix while keeping the same wires
+    # and parameters. Only lower operators whose action we know.
+    if type(operation) is _ADJOINT_TYPE:
+        if type(operation.base) is qml.S:
             return "sdg"
-        if isinstance(operation.base, qml.T):
+        if type(operation.base) is qml.T:
             return "tdg"
         raise PennyLaneError(
             f"tzap does not support PennyLane operation {operation.name!r}; only adjoints of "
@@ -88,7 +95,7 @@ def _operation_name(operation) -> str:
         )
 
     for operation_type, name in _SIMPLE_OPERATIONS:
-        if isinstance(operation, operation_type):
+        if type(operation) is operation_type:
             return name
     raise PennyLaneError(
         f"tzap does not support PennyLane operation {operation.name!r}; decompose to "
@@ -109,6 +116,9 @@ def _concrete_angle(operation) -> float:
             f"tzap requires {name} angles to be concrete and non-trainable; "
             "optimizing a trainable or traced angle would break autodiff"
         )
+    # float() can silently discard a length-one batch or an imaginary part.
+    if qml.math.ndim(angle) != 0 or qml.math.iscomplexobj(angle):
+        raise PennyLaneError(f"tzap requires {name} angles to be real scalars")
     try:
         value = float(angle)
     except (TypeError, ValueError) as error:
@@ -152,11 +162,21 @@ def _tape_to_qasm(
         lines.append(f"creg c[{len(mid_measurements)}];")
 
     for operation in tape.operations:
-        if isinstance(operation, qml.GlobalPhase):
+        if type(operation) is qml.GlobalPhase:
             global_phases.append(operation)
             continue
 
         if isinstance(operation, qml.measurements.MidMeasureMP):
+            # Folding a Z phase across a measurement is sound only in the
+            # computational basis. Subclasses include X and Y readouts.
+            if (
+                type(operation) is not qml.measurements.MidMeasureMP
+                or len(operation.wires) != 1
+            ):
+                raise PennyLaneError(
+                    "tzap requires single-wire computational-basis mid-circuit "
+                    "measurements; diagonalize other measurement bases first"
+                )
             if operation.postselect is not None:
                 raise PennyLaneError(
                     "tzap does not support dynamic circuits with postselection"
@@ -196,7 +216,7 @@ def _indices(operands: str) -> list[int]:
 def _output_operations(
     qasm: str,
     wires: Sequence[object],
-    mid_measurements: Sequence[object] = (),
+    mid_measurements: Sequence[qml.measurements.MidMeasureMP] = (),
 ):
     operations = []
     resets_to_skip: dict[object, int] = {}
@@ -216,7 +236,7 @@ def _output_operations(
                 if cbit < len(mid_measurements):
                     measurement = mid_measurements[cbit]
                 else:
-                    measurement = qml.measurements.MidMeasureMP(wires=wire)
+                    measurement = qml.measurements.MidMeasureMP(wires=[wire])
                 operations.append(measurement)
                 if measurement.reset:
                     resets_to_skip[wire] = resets_to_skip.get(wire, 0) + 1
@@ -239,19 +259,19 @@ def _output_operations(
                 )
                 operations.append(operation_type(wires=wire_operands))
             elif name == "x":
-                operations.append(qml.PauliX(wires=wire_operands[0]))
+                operations.append(qml.PauliX(wires=wire_operands))
             elif name == "h":
-                operations.append(qml.Hadamard(wires=wire_operands[0]))
+                operations.append(qml.Hadamard(wires=wire_operands))
             elif name == "s":
-                operations.append(qml.S(wires=wire_operands[0]))
+                operations.append(qml.S(wires=wire_operands))
             elif name == "sdg":
-                operations.append(qml.adjoint(qml.S(wires=wire_operands[0])))
+                operations.append(qml.adjoint(qml.S(wires=wire_operands)))
             elif name == "z":
-                operations.append(qml.PauliZ(wires=wire_operands[0]))
+                operations.append(qml.PauliZ(wires=wire_operands))
             elif name == "t":
-                operations.append(qml.T(wires=wire_operands[0]))
+                operations.append(qml.T(wires=wire_operands))
             elif name == "tdg":
-                operations.append(qml.adjoint(qml.T(wires=wire_operands[0])))
+                operations.append(qml.adjoint(qml.T(wires=wire_operands)))
             elif name == "cx":
                 operations.append(qml.CNOT(wires=wire_operands))
             elif name == "cz":
@@ -266,7 +286,7 @@ def _output_operations(
                     resets_to_skip[wire] -= 1
                 else:
                     operations.append(
-                        qml.measurements.MidMeasureMP(wires=wire, reset=True)
+                        qml.measurements.MidMeasureMP(wires=[wire], reset=True)
                     )
             else:
                 raise PennyLaneError(
@@ -280,6 +300,7 @@ def _output_operations(
 def _optimize_transform(
     tape: QuantumScript,
     *,
+    composable: bool = False,
     level: str = "O3",
     passes: Iterable[str] | None = None,
     fixpoint: bool = False,
@@ -308,6 +329,19 @@ def _optimize_transform(
     phase into a wrong relative phase. Control first, then optimize.
     """
 
+    # Reading the public property eagerly marks every plain float trainable
+    # on a new QuantumScript. Honor a selection already made on the tape.
+    selected = getattr(tape, "_trainable_params", None)
+    if selected is not None:
+        for i in selected:
+            info = tape.par_info[i]
+            if (
+                info["op_idx"] < len(tape.operations)
+                and type(info["op"]) is not qml.GlobalPhase
+            ):
+                raise PennyLaneError(
+                    "tzap requires non-trainable rotation parameters to preserve autodiff"
+                )
     qasm, wires, global_phases = _tape_to_qasm(tape)
     pass_list = None if passes is None else tuple(passes)
     result = optimize_qasm(
@@ -341,6 +375,42 @@ def _optimize_transform(
         ),
     ]
     transformed_tape = tape.copy(operations=optimized_operations)
+    # With no device wire list, all-wire measurements use the tape's wire
+    # order, including wires whose last operation just cancelled. An explicit
+    # measurement wire list would also narrow results on fixed-width devices.
+    # An unmeasured helper can also feed an all-wire readout in its caller.
+    if (
+        (composable and not tape.measurements)
+        or any(not m.wires for m in tape.measurements)
+    ) and transformed_tape.wires != tape.wires:
+        with qml.QueuingManager.stop_recording():
+            anchor = qml.GlobalPhase(0.0, wires=tape.wires)
+        transformed_tape = tape.copy(operations=[anchor, *optimized_operations])
+
+    # Rebuilt angles are constants. Retain trainable indices only for
+    # original global phases and measurement parameters, in their new slots.
+    keep = set(range(len(tape.par_info))) if selected is None else set(selected)
+    phase_indices = [
+        i
+        for i, info in enumerate(tape.par_info)
+        if info["op_idx"] < len(tape.operations) and type(info["op"]) is qml.GlobalPhase
+    ]
+    measurement_indices = [
+        i
+        for i, info in enumerate(tape.par_info)
+        if info["op_idx"] >= len(tape.operations)
+    ]
+    anchor_count = len(transformed_tape.operations) - len(optimized_operations)
+    first_measurement = len(transformed_tape.par_info) - len(measurement_indices)
+    transformed_tape.trainable_params = [
+        pos
+        for start, indices in (
+            (anchor_count, phase_indices),
+            (first_measurement, measurement_indices),
+        )
+        for pos, old in enumerate(indices, start)
+        if old in keep
+    ]
 
     def null_postprocessing(results):
         return results[0]
@@ -395,7 +465,7 @@ def optimize(
     }
 
     def apply_transform(target):
-        return _optimize_transform(target, **options)
+        return _optimize_transform(target, composable=callable(target), **options)
 
     if tape is None:
         return apply_transform

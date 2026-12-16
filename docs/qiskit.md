@@ -54,9 +54,14 @@ The input circuit must use the gates listed under
 [Circuit support](../README.md#circuit-support). Use Qiskit's transpiler to
 translate other operations into that basis before running tzap.
 
-`rz` angles must be bound, finite real numbers. Symbolic parameters,
+All rotation and phase angles must be bound, finite real numbers. Symbolic parameters,
 classically conditioned gates, control-flow operations, and operations
 outside the supported basis raise Qiskit's `TranspilerError`.
+
+Synthesize `PauliEvolutionGate`, `UnitaryGate` and `HamiltonianGate` explicitly
+before optimization, including inside custom definitions. Qiskit may approximate
+these gates when it generates their definitions. Bind every parameter first,
+even in expressions such as `x - x + 1` that evaluate to a constant.
 
 ## API and options
 
@@ -109,6 +114,9 @@ The adapter retains:
 - circuit name and metadata;
 - the circuit's `global_phase` attribute, copied unchanged (see below);
 - measurements, resets, and their classical-bit mappings.
+
+The `optimize` convenience function also preserves the input circuit's
+transpiler layout, including the mapping from logical to physical qubits.
 
 ### Global phase is not tracked
 

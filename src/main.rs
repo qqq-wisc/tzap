@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -12,6 +12,7 @@ use tzap::super_opt::BASE_GATE_SET;
 
 mod cli;
 mod json;
+mod output_file;
 mod progress;
 mod ui;
 
@@ -110,21 +111,28 @@ impl Observer for Terminal {
     /// blank: it should stay flush with whatever comes right after it, whether
     /// that's this, the MURM message, or a box directly.
     fn pass_done(&self, name: &str, input: &Circuit, result: &Circuit, elapsed: Duration) {
-        let metrics = Metrics::of(result);
+        // Program regions count native operations. Flat reports count the
+        // statements in the serialized QASM on both sides of each pass.
+        let metrics = (!self.ui.quiet()).then(|| Metrics::of(result));
+        let (input_gates, output_gates) = if self.native_counts {
+            (input.gates().len(), result.gates().len())
+        } else {
+            (
+                emitted_count(input),
+                metrics.map_or_else(|| emitted_count(result), |m| m.gates),
+            )
+        };
         self.record(|recording| {
             let stage = recording.current_stage();
             recording.passes.push(PassRecord {
                 stage,
                 name: name.to_string(),
-                input_gates: input.gates().len(),
-                output_gates: if self.native_counts {
-                    result.gates().len()
-                } else {
-                    metrics.gates
-                },
+                input_gates,
+                output_gates,
                 seconds: elapsed.as_secs_f64(),
             })
         });
+        let Some(metrics) = metrics else { return };
         let rz_report = (metrics.rz > 0).then(|| format!(" · {} Rz", fmt_num(metrics.rz)));
         // Gate count shows both sides: a decomposition grows the circuit, and
         // the final result banner measures its reduction against *this* count,
@@ -134,8 +142,8 @@ impl Observer for Terminal {
             "  {}\n\t{} {} → {} gates · {} 2q gates · {} T/Tdg{} · {} depth · {:.3}s",
             name,
             self.ui.elbow(true),
-            fmt_num(input.gates().len()),
-            fmt_num(metrics.gates),
+            fmt_num(input_gates),
+            fmt_num(output_gates),
             fmt_num(metrics.two_qubit),
             fmt_num(metrics.t),
             rz_report.as_deref().unwrap_or(""),
@@ -400,14 +408,18 @@ fn fmt_median(median: f64) -> String {
     }
 }
 
+fn emitted_count(circuit: &Circuit) -> usize {
+    let mut count = 0;
+    tzap::qasm::for_each_emitted_in(circuit, |_| count += 1);
+    count
+}
+
 /// CCX/CCZ statements in the emitted QASM (CSWAP is written with one CCX).
 fn toffolis(circuit: &Circuit) -> usize {
     let mut count = 0;
-    for gate in circuit.gates() {
-        tzap::qasm::for_each_emitted(gate, |g| {
-            count += usize::from(matches!(g, Gate::ccx { .. } | Gate::ccz { .. }));
-        });
-    }
+    tzap::qasm::for_each_emitted_in(circuit, |g| {
+        count += usize::from(matches!(g, Gate::ccx { .. } | Gate::ccz { .. }));
+    });
     count
 }
 
@@ -453,9 +465,14 @@ struct Prepared {
 }
 
 /// Prepare the final representation before reporting success or writing a file.
-fn prepare_output(ui: &Ui, run: &Run, circuit: &Circuit) -> Prepared {
+fn prepare_output(
+    ui: &Ui,
+    run: &Run,
+    circuit: &Circuit,
+    qasm: impl FnOnce() -> String,
+) -> Prepared {
     if !(run.to_pbc || run.visualize_pbc.is_some()) {
-        let output = run.output_path.as_ref().map(|_| circuit.to_qasm());
+        let output = run.output_path.as_ref().map(|_| qasm());
         return Prepared {
             output,
             drawing: None,
@@ -500,7 +517,7 @@ fn prepare_output(ui: &Ui, run: &Run, circuit: &Circuit) -> Prepared {
             }),
         )
     } else {
-        run.output_path.as_ref().map(|_| circuit.to_qasm())
+        run.output_path.as_ref().map(|_| qasm())
     };
     let stats = |axes| PbcStats {
         axes,
@@ -598,7 +615,8 @@ fn write_output(ui: &Ui, run: &Run, output: Option<String>) {
         ui.write_stdout(&output);
         return;
     }
-    fs::write(path, &output).unwrap_or_else(|e| ui.abort(&format!("Error writing {path}: {e}")));
+    output_file::write(path, &output)
+        .unwrap_or_else(|e| ui.abort(&format!("Error writing {path}: {e}")));
     ui.info(&format!("  wrote {path}"));
 }
 
@@ -633,7 +651,7 @@ fn read_input(ui: &Ui, path: &str) -> (String, Option<u64>, Instant) {
     } else {
         fs::read_to_string(path).unwrap_or_else(|e| ui.abort(&format!("Error reading {path}: {e}")))
     };
-    let bytes = known_size.or(Some(qasm.len() as u64));
+    let bytes = Some(qasm.len() as u64);
     (qasm, bytes, parse_start)
 }
 
@@ -653,7 +671,7 @@ fn read_circuit(
     ui.info(&format!(
         "\t{} {} · {}",
         ui.elbow(false),
-        count(circuit.num_qubits, "qubit"),
+        count(circuit.num_qubits(), "qubit"),
         count(circuit.gates().len(), "gate"),
     ));
     if metrics {
@@ -768,69 +786,69 @@ fn finish(
             start.elapsed().as_secs_f64(),
         );
     }
-    let prepared = prepare_output(ui, run, result);
-    write_output(ui, run, prepared.output);
-    if let Some((path, svg)) = &prepared.drawing {
-        fs::write(path, svg).unwrap_or_else(|e| ui.abort(&format!("Error writing {path}: {e}")));
-        ui.info(&format!("  wrote PBC drawing {path}"));
-    }
+    let prepared = prepare_output(ui, run, result, || {
+        tzap::qasm::try_serialize(result)
+            .unwrap_or_else(|e| ui.abort(&format!("Error writing QASM: {e}")))
+    });
+    let pbc = write_prepared(ui, run, prepared);
     if run.to_pbc {
         ui.info(&format!("  Done in {:.3}s", start.elapsed().as_secs_f64()));
+    }
+    pbc
+}
+
+fn write_prepared(ui: &Ui, run: &Run, prepared: Prepared) -> Option<json::PbcReport> {
+    write_output(ui, run, prepared.output);
+    if let Some((path, svg)) = &prepared.drawing {
+        // A previously absent destination may now resolve through an alias.
+        cli::check_output_paths(run.output_path.as_deref(), run.visualize_pbc.as_deref());
+        output_file::write(path, svg)
+            .unwrap_or_else(|e| ui.abort(&format!("Error writing {path}: {e}")));
+        ui.info(&format!("  wrote PBC drawing {path}"));
     }
     prepared.pbc
 }
 
 fn run_program(
-    version: tzap::program::Version,
     ui: Ui,
     mut run: Run,
     json: bool,
     start: Instant,
-    source: &str,
+    program: tzap::program::Program<'_>,
+    bytes: Option<u64>,
     parse_start: Instant,
 ) {
-    if version == tzap::program::Version::Three {
-        ui.finish_inline(tzap::qasm3::EXPERIMENTAL_NOTE);
-    }
+    let version = program.version();
     let major = version.number();
-    let label = if run.reads_stdin() {
-        "<stdin>"
-    } else {
-        &run.input_path
-    };
-    let base = if run.reads_stdin() {
-        std::path::Path::new(".")
-    } else {
-        std::path::Path::new(&run.input_path)
-            .parent()
-            .unwrap_or(std::path::Path::new("."))
-    };
-    run.include_paths.insert(0, base.to_owned());
-    let resolved = version
-        .resolve_includes(source, &run.include_paths)
-        .unwrap_or_else(|e| ui.abort(&format!("Error parsing {label}: {e}")));
-    let program = version
-        .parse(&resolved, run.inline_custom_gates)
-        .unwrap_or_else(|e| ui.abort(&format!("Error parsing {label}: {e}")));
     if run.to_pbc || run.visualize_pbc.is_some() {
-        ui.abort(&format!(
-            "Error: PBC output and visualization are unavailable for OpenQASM {major} programs"
-        ));
+        // A drawing needs numeric operands, but the main QASM output still
+        // uses the source-preserving program writer and its register layout.
+        let unavailable = || {
+            ui.abort(&format!(
+                "Error: PBC output and visualization are unavailable for OpenQASM {major} programs"
+            ))
+        };
+        if run.to_pbc || version == tzap::program::Version::Three {
+            unavailable();
+        }
+        let flat = tzap::qasm::parse(program.source()).unwrap_or_else(|_| unavailable());
+        check_pbc_input(&ui, &run, &flat);
     }
     let parse_seconds = parse_start.elapsed().as_secs_f64();
     for warning in program.warnings() {
-        eprintln!("warning: {warning}");
+        let _ = writeln!(io::stderr(), "warning: {warning}");
     }
     let regions = program.regions().len();
+    let gates = program.gate_count();
     let qubits = (!program.has_unresolved_widths()).then(|| program.num_qubits());
     ui.finish_inline(&format!("  Parsed OpenQASM {major} in {parse_seconds:.3}s"));
     ui.info(&format!(
         "  {} · {} · {} (static counts)",
         qubits.map_or_else(|| "unknown qubit count".to_owned(), |n| count(n, "qubit")),
-        count(program.gate_count(), "native gate"),
+        count(gates, "native gate"),
         count(regions, "gate region")
     ));
-    run.resolve_parallel(program.gate_count());
+    run.resolve_parallel(gates);
     // Avoid a separate progress display for every branch or loop.
     let mut observer = Terminal::new(Ui::new(Verbosity::Quiet), json);
     observer.native_counts = true;
@@ -855,21 +873,36 @@ fn run_program(
     if report.numerical.certified_syntheses != 0 {
         ui.note("Rotation synthesis bounds apply per gate execution only");
     }
-    write_output(&ui, &run, Some(result.qasm));
-    if json {
+    let output_names = json.then(|| {
+        version
+            .statement_names(&result.qasm)
+            .unwrap_or_else(|e| ui.abort(&format!("Error reading optimized QASM: {e}")))
+    });
+    let pbc = if run.visualize_pbc.is_some() {
+        let flat = tzap::qasm::parse(&result.qasm)
+            .unwrap_or_else(|e| ui.abort(&format!("Error drawing optimized QASM: {e}")));
+        let prepared = prepare_output(&ui, &run, &flat, || result.qasm);
+        write_prepared(&ui, &run, prepared)
+    } else {
+        write_output(&ui, &run, Some(result.qasm));
+        None
+    };
+    if let Some(names) = output_names {
         let info = RunInfo {
             input_path: (!run.reads_stdin()).then_some(run.input_path.as_str()),
-            input_bytes: Some(source.len() as u64),
+            input_bytes: bytes,
             input_qubits: qubits,
+            input_registers: program.register_layout(),
+            output_registers: program.register_layout(),
             input_gate_set: program.gate_set(),
             parse_seconds,
             output_path: run.output_path.as_deref(),
-            output_gate_set: result.gate_set.names().collect(),
+            output_gate_set: names.iter().map(String::as_str).collect(),
             seconds: start.elapsed().as_secs_f64(),
             gate_opts_off: false,
             output_is_pbc: false,
             pbc_passes: &[],
-            pbc: None,
+            pbc: pbc.as_ref(),
             program_regions: Some((major, regions)),
         };
         ui.write_stdout(&json::render(
@@ -883,7 +916,12 @@ fn run_program(
 
 fn main() {
     let start = Instant::now();
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<String> = env::args_os()
+        .map(|arg| {
+            arg.into_string()
+                .unwrap_or_else(|arg| arg_error(format!("argument is not valid UTF-8: {arg:?}")))
+        })
+        .collect();
     let opts = parse_args(&args);
     let Opts { action, ui, json } = opts;
 
@@ -901,25 +939,56 @@ fn main() {
         env!("CARGO_PKG_VERSION"),
         ui.reset()
     ));
+    for flag in &run.ignored {
+        let reason = if run.gate_opts_off {
+            "without gate-level optimization"
+        } else {
+            "in a conversion-only pipeline"
+        };
+        ui.note(&format!("  {flag} has no effect {reason}"));
+    }
     let bare_pbc = run.to_pbc
         && !run.options.converts_to_clifford_t()
         && run.options.passes.as_ref().is_some_and(Vec::is_empty);
     let (source, bytes, parse_start) = read_input(&ui, &run.input_path);
-    let input = if run.to_pbc || run.visualize_pbc.is_some() {
+    let label = if run.reads_stdin() {
+        "<stdin>"
+    } else {
+        &run.input_path
+    };
+    let input = if run.to_pbc {
         tzap::program::Input::for_conversion(&source)
     } else {
         tzap::program::Input::classify(&source)
     };
     let circuit = match input {
         tzap::program::Input::Program(v) => {
-            return run_program(v, ui, run, json, start, &source, parse_start);
+            if v == tzap::program::Version::Three {
+                ui.finish_inline(tzap::qasm3::EXPERIMENTAL_NOTE);
+            }
+            let base = std::path::Path::new(&run.input_path)
+                .parent()
+                .unwrap_or(std::path::Path::new("."));
+            run.include_paths.insert(0, base.to_owned());
+            let resolved = v
+                .resolve_includes_with(&source, &run.include_paths, |library| {
+                    cli::check_library_path(&run, library);
+                })
+                .unwrap_or_else(|e| ui.abort(&format!("Error parsing {label}: {e}")));
+            // A QASM 2 include may be the only reason the flat parser failed.
+            if run.to_pbc
+                && v == tzap::program::Version::Two
+                && let Ok(circuit) = tzap::qasm::parse(&resolved)
+            {
+                circuit
+            } else {
+                let program = v
+                    .parse_for_optimization(&resolved, run.inline_custom_gates, &run.options)
+                    .unwrap_or_else(|e| ui.abort(&format!("Error parsing {label}: {e}")));
+                return run_program(ui, run, json, start, program, bytes, parse_start);
+            }
         }
         tzap::program::Input::Flat(c) => c,
-    };
-    let label = if run.reads_stdin() {
-        "<stdin>"
-    } else {
-        &run.input_path
     };
     let parsed = read_circuit(&ui, label, bare_pbc, circuit, bytes, parse_start);
     drop(source);
@@ -945,11 +1014,6 @@ fn main() {
             "  Gate-level optimization is off with --to-pbc{instead}; pass -O3 or --passes to \
              enable it"
         ));
-        for flag in &run.ignored {
-            ui.note(&format!(
-                "  {flag} has no effect without gate-level optimization"
-            ));
-        }
     }
     // With PBC output, the gate pipeline is a preliminary: it runs silently
     // and is summarized in one line, keeping the report on the PBC. The
@@ -1035,7 +1099,9 @@ fn main() {
             input_path: (!run.reads_stdin()).then_some(run.input_path.as_str()),
             program_regions: None,
             input_bytes: parsed.bytes,
-            input_qubits: Some(parsed.circuit.num_qubits),
+            input_qubits: Some(parsed.circuit.num_qubits()),
+            input_registers: Some(parsed.circuit.register_layout()),
+            output_registers: Some(result.register_layout()),
             input_gate_set: parsed.circuit.gate_set(),
             parse_seconds: parsed.seconds,
             output_path: run.output_path.as_deref(),

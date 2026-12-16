@@ -18,23 +18,28 @@ pub fn resolve_includes<'a>(
     source: &'a str,
     directories: &[PathBuf],
 ) -> Result<Cow<'a, str>, String> {
-    if directories.is_empty() || !source.contains("include") {
-        return Ok(Cow::Borrowed(source));
-    }
-    let v31 = !matches!(qasm::version(source, true), Ok("3" | "3.0"));
-    resolve(source, directories, Some(v31))
+    resolve(
+        source,
+        directories,
+        crate::program::Version::Three,
+        &mut |_| {},
+    )
 }
 
 pub(crate) fn resolve<'a>(
     source: &'a str,
     directories: &[PathBuf],
-    v31: Option<bool>,
+    version: crate::program::Version,
+    on_file: &mut dyn FnMut(&Path),
 ) -> Result<Cow<'a, str>, String> {
     if directories.is_empty() || !source.contains("include") {
         return Ok(Cow::Borrowed(source));
     }
+    let v31 = (version == crate::program::Version::Three)
+        .then(|| !matches!(qasm::version(source, true), Ok("3" | "3.0")));
     let mut loader = Loader {
         dirs: directories,
+        on_file,
         stack: vec![],
         remaining: 64 * 1024 * 1024,
         v31,
@@ -53,6 +58,7 @@ pub(crate) fn resolve<'a>(
 
 struct Loader<'a> {
     dirs: &'a [PathBuf],
+    on_file: &'a mut dyn FnMut(&Path),
     stack: Vec<PathBuf>,
     remaining: u64,
     v31: Option<bool>,
@@ -127,6 +133,7 @@ impl Loader<'_> {
             .ok_or("include expansion limit exceeded")?;
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("include '{}': {e}", path.display()))?;
+        (self.on_file)(&path);
         self.stack.push(path.clone());
         let result = self
             .expand(text.trim_start_matches('\u{feff}'), path.parent())

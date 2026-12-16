@@ -10,16 +10,16 @@ open Pauli
 abbrev Cache := IO.Ref (Option (MurmConfig × Murm))
 
 private def table (cache : Cache) (n : Shape) (ops : List Op) (o : Options)
-    (forbidden : GateSet) (names : List PassName) : IO (SuperOptConfig × Murm) := do
+    (forbidden : GateSet) (names : List PassName) : IO (SuperOptConfig × Murm × Bool) := do
   let gs := ops.filterMap Op.asGate
   let c := RawCircuit.ofGates n.qubits n.bits gs
   let (cfg, key) := resolveBounds o c.gateSet forbidden
-  if !names.contains .SuperOpt || key.basis.isEmpty then return (cfg, default)
+  if !names.contains .SuperOpt || key.basis.isEmpty then return (cfg, default, false)
   if let some (prev, m) ← cache.get then
-    if prev == key then return (cfg, m)
+    if prev == key then return (cfg, m, true)
   let (_, _, m) ← prepareMurm c o forbidden names
   cache.set (some (key, m))
-  return (cfg, m)
+  return (cfg, m, true)
 
 private def deterministic (cfg : SuperOptConfig) (m : Murm) : PassName → Option RegionPass
   | .PhaseFoldPauli => some pauliPass
@@ -45,15 +45,18 @@ private def sampled (n : Shape) (ops : List Op) : IO (List Op) := do
   return pieces.flatten
 
 private def rounds (cache : Cache) (n : Shape) (o : Options) (names : List PassName)
-    (cfg : SuperOptConfig) (m : Murm) : Nat → List Op → IO (List Op)
+    (cfg : SuperOptConfig) (m : Murm) (forbidden : GateSet) : Nat → List Op → IO (List Op)
   | 0, ops => pure ops
   | fuel+1, ops => do
     let mut next := ops
+    let mut excluded := forbidden
     for name in names do
       -- Explicit SuperOpt sees the gate set after preceding decompositions.
-      let (cfg', m') ← if o.passes.isSome && name == .SuperOpt then
-          table cache n next o GateSet.empty [name]
-        else pure (cfg, m)
+      let (cfg', m', enabled) ← if o.passes.isSome && name == .SuperOpt then
+          table cache n next o excluded [name]
+        else pure (cfg, m, true)
+      excluded := afterLowering excluded name
+      if !enabled then continue
       match deterministic cfg' m' name with
       | some p => next := p.run n next
       | none =>
@@ -63,7 +66,7 @@ private def rounds (cache : Cache) (n : Shape) (o : Options) (names : List PassN
         if !names.contains .PhaseFoldPauli && next.any (fun op =>
             match op with | .rotation .. => true | _ => false) then
           next := pauliPass.run n next
-    if next.length < ops.length then rounds cache n o names cfg m fuel next
+    if next.length < ops.length then rounds cache n o names cfg m excluded fuel next
     else return next
 
 private def stage (cache : Cache) (n : Shape) (ops : List Op) (o : Options)
@@ -72,14 +75,14 @@ private def stage (cache : Cache) (n : Shape) (ops : List Op) (o : Options)
   let fuel := if o.fixpoint then ops.length + 1
     else if o.passes.isSome || !o.level.usesSuperOpt then 1
     else o.level.maxRounds.getD (ops.length + 1)
-  let (cfg, m) ← table cache n ops o forbidden (if o.passes.isSome then [] else names)
+  let (cfg, m, _) ← table cache n ops o forbidden (if o.passes.isSome then [] else names)
   if o.passes.isNone then
     if let [.native gs] := split ops then
       let result ← runConfigured cfg m (.ofGates n.qubits n.bits gs) o
       return result.gates.map Op.gate
   if !names.contains .PhaseFoldRand && !(o.passes.isSome && names.contains .SuperOpt) then
     return repeatSweep (names.filterMap (deterministic cfg m)) n fuel ops
-  rounds cache n o names cfg m fuel ops
+  rounds cache n o names cfg m forbidden fuel ops
 
 def optimizeRegion (cache : Cache) (n : Shape) (ops : List Op) (o : Options) : IO (List Op) := do
   let before ← stage cache n ops o GateSet.empty
@@ -140,12 +143,13 @@ private def process (src dst : IO.FS.Handle) (o : Options) : IO (String × Repor
     dst.flush
   throw (IO.userError "missing program output")
 
-def optimizeFile (path : String) (dirs : Array String) (expand : Bool) (o : Options) :
+def optimizeFile (path : String) (dirs : Array String) (expand : Bool) (o : Options)
+    (output : Option String := none) :
     IO (String × Report) := do
   let name := "tzap-lean-frontend" ++ (if System.Platform.isWindows then ".exe" else "")
   let child ← IO.Process.spawn {
     cmd := ((← IO.appDir) / name).toString
-    args := #[path, if expand then "inline" else "keep"] ++ dirs
+    args := #[path, if expand then "inline" else "keep", output.getD ""] ++ dirs
     stdin := .piped, stdout := .piped, stderr := .inherit }
   let result ← try process child.stdout child.stdin o
     catch e => do

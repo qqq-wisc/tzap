@@ -10,7 +10,7 @@ use crate::angle::{Angle, AngleContext};
 use crate::circuit::{Circuit, Gate, Qubit};
 use crate::pass::{Pass, PassState};
 
-use super::{is_region_barrier, LivePhase};
+use super::{LivePhase, is_region_barrier};
 
 #[derive(Clone, Debug)]
 struct SparseParity {
@@ -85,9 +85,9 @@ pub fn phase_fold_sparse(circuit: &Circuit) -> Circuit {
     phase_fold_sparse_with_context(circuit, &mut PassState::default().angles)
 }
 
-fn phase_fold_sparse_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Circuit {
+pub(super) fn phase_fold_sparse_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Circuit {
     let mut next_variable = 0;
-    let mut qubits: Vec<SparseParity> = (0..circuit.num_qubits)
+    let mut qubits: Vec<SparseParity> = (0..circuit.num_qubits())
         .map(|_| {
             let parity = SparseParity::fresh(next_variable);
             next_variable += 1;

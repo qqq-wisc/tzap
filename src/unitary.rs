@@ -400,7 +400,7 @@ fn gate_matrix_rz(theta: &crate::angle::Angle) -> [[C; 2]; 2] {
 }
 
 pub(crate) fn circuit_unitary(circuit: &Circuit) -> Vec<Vec<C>> {
-    let n = circuit.num_qubits;
+    let n = circuit.num_qubits();
     let mut mat = Mat::identity(n);
     fn apply(mat: &mut Mat, n: usize, gate: &Gate) {
         match gate {
@@ -514,7 +514,7 @@ pub(crate) fn circuit_unitary(circuit: &Circuit) -> Vec<Vec<C>> {
 /// (CPTP) operations and unitary equivalence is not well-defined. Tests that need to
 /// compare circuits with measurements should split off the unitary prefix.
 pub fn circuits_equiv(a: &Circuit, b: &Circuit, tol: f64) -> bool {
-    assert_eq!(a.num_qubits, b.num_qubits);
+    assert_eq!(a.num_qubits(), b.num_qubits());
     assert!(
         !a.has_measurement(),
         "circuits_equiv: left circuit contains measurement/reset — not a unitary"
@@ -1375,27 +1375,20 @@ fn floating_reference_detects_lost_symbolic_quarter_turns() {
             .unwrap()
             .checked_add_signed(1, &numeric)
             .unwrap();
-        let before = Circuit {
-            num_qubits: 1,
-            num_cbits: 0,
-            gates: vec![Gate::p(mixed, 0)],
-        };
-        let wrong = Circuit {
-            num_qubits: 1,
-            num_cbits: 0,
-            gates: vec![Gate::p(numeric, 0)],
-        };
+        let before = Circuit::from_gates(1, 0, vec![Gate::p(mixed, 0)]).unwrap();
+        let wrong = Circuit::from_gates(1, 0, vec![Gate::p(numeric, 0)]).unwrap();
         assert!(!circuits_equiv(&before, &wrong, 1e-12));
     }
-    let branch_phase = Circuit {
-        num_qubits: 2,
-        num_cbits: 0,
-        gates: vec![Gate::crz {
+    let branch_phase = Circuit::from_gates(
+        2,
+        0,
+        vec![Gate::crz {
             theta: Angle::pi_fraction(2, 1).unwrap(),
             control: 0,
             target: 1,
         }],
-    };
+    )
+    .unwrap();
     assert!(!circuits_equiv(&branch_phase, &Circuit::new(2), 1e-12));
 }
 

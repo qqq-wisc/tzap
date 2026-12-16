@@ -69,6 +69,52 @@ fn headerless_feedback_stays_real_valued_and_guarded_writes_are_atomic() {
 }
 
 #[test]
+fn guarded_u_rewrites_are_stable_without_a_library() {
+    let header = "OPENQASM 2.0; qreg q[1]; creg c[1]; ";
+    let src = format!("{header}if(c==0) U(0,0,pi/4) q[0]; if(c==0) U(0,0,pi/4) q[0];");
+    let run = |src: &str| {
+        Tzap::new(&["-", "-O1", "-q", "-o", "-"])
+            .stdin(src)
+            .run()
+            .ok(src)
+            .stdout
+    };
+    let out = run(&src);
+    assert_eq!(out, format!("{header}if(c==0) U(0,0,pi/2) q[0];"));
+    assert_eq!(parse_program(&src).unwrap().gate_count(), 2);
+    assert_eq!(parse_program(&out).unwrap().gate_count(), 1);
+    assert_eq!(run(&out), out);
+    let measured =
+        format!("{header}if(c==0) U(0,0,pi/4) q[0]; measure q -> c; if(c==0) U(0,0,pi/4) q[0];");
+    let measured = run(&measured);
+    assert_eq!(measured.matches("if(c==0)").count(), 2);
+    assert!(measured.contains("measure q -> c;"));
+    assert_eq!(run(&measured), measured);
+}
+
+#[test]
+fn program_euler_expansion_omits_only_proven_zero_terms() {
+    for (op, expected) in [
+        ("U(0,0,0)", 0),
+        ("U(0,pi-pi,pi/7)", 1),
+        ("U(0,pi,1e-23)", 2),
+        ("u2(0,0)", 1),
+        ("u3(pi/3,0,pi/7)", 2),
+        ("wrapper(pi/7)", 1),
+    ] {
+        let src = format!(
+            "{HEADER}gate inner(a) r {{ U(0,0,a) r; }} gate wrapper(a) r {{ inner(a) r; }}
+            if(c==0) {op} q;"
+        );
+        assert_eq!(
+            parse_program(&src).unwrap().gate_count(),
+            3 * expected,
+            "{op}"
+        );
+    }
+}
+
+#[test]
 fn barriers_and_opaque_calls_in_nested_definitions_are_transitive_fences() {
     for (decl, body) in [
         ("opaque pulse(t) a;", "pulse(pi) a;"),
@@ -84,14 +130,92 @@ fn barriers_and_opaque_calls_in_nested_definitions_are_transitive_fences() {
 
 #[test]
 fn local_native_spellings_are_resolved_before_emitting_replacements() {
-    let s = "OPENQASM 2.0; opaque x a; gate h a { U(pi,0,pi) a; } qreg q[1]; x q; x q; barrier q; h q; U(0,0,pi) q; U(0,0,pi) q;";
+    let s = "OPENQASM 2.0; opaque x a; gate foo a { U(pi,0,pi) a; } qreg q[1]; x q; x q; barrier q; foo q; U(0,0,pi) q; U(0,0,pi) q;";
     let out = o3(s);
     assert!(
-        out.contains("x q; x q; barrier q; U(") && !out.contains("h q;"),
+        out.contains("x q; x q; barrier q; U(") && !out.contains("foo q;"),
         "{out}"
     );
     let s = format!("{HEADER}gate swap a,b {{ x a; }} swap q[0],q[1]; x q[0];");
     assert!(!o3(&s).contains("swap q[0]"));
+}
+
+#[test]
+fn standard_gate_definitions_are_rejected_with_or_without_an_include() {
+    for prefix in ["", "include \"qelib1.inc\"; "] {
+        for def in [
+            "gate h a { U(pi,0,pi) a; }",
+            "gate cu3(a,b,c) r,t { CX r,t; }",
+        ] {
+            let src = format!("OPENQASM 2.0; {prefix}{def} qreg q[2];");
+            assert!(parse(&src).is_err());
+            assert!(parse_program(&src).is_err());
+            let run = Tzap::new(&["-", "-q", "-o", "-"])
+                .stdin(&src)
+                .run()
+                .failed(&src);
+            assert!(run.stdout.is_empty() && run.stderr.contains("conflicting gate name"));
+        }
+    }
+}
+
+#[test]
+fn explicit_and_inserted_libraries_must_not_conflict_with_registers() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("out.qasm");
+    fs::write(&dst, "saved").unwrap();
+    for src in [
+        "OPENQASM 2.0; include \"qelib1.inc\"; qreg x[1];",
+        "OPENQASM 2.0; creg t[1]; include \"qelib1.inc\";",
+        "OPENQASM 2.0; gate foo a { U(pi,0,pi) a; } qreg x[1]; barrier x; foo x[0];",
+        "OPENQASM 2.0; qreg q[1]; creg x[1]; U(pi,0,pi) q[0]; measure q[0] -> x[0];",
+    ] {
+        assert_eq!(parse_program(src).is_err(), src.contains("include"));
+        let run = Tzap::new(&["-", "-O1", "--to-clifford-t", "-o", dst.to_str().unwrap()])
+            .stdin(src)
+            .run()
+            .failed(src);
+        assert!(
+            run.stderr.contains("conflicts with qelib1.inc"),
+            "{}",
+            run.stderr
+        );
+        assert_eq!(fs::read_to_string(&dst).unwrap(), "saved");
+    }
+    // Measurement-only programs do not need a library.
+    let src = "OPENQASM 2.0; qreg x[1]; creg z[1]; measure x -> z;";
+    let run = Tzap::new(&["-", "-q", "--to-clifford-t", "-o", "-"])
+        .stdin(src)
+        .run()
+        .ok(src);
+    assert_eq!(run.stdout, src);
+}
+
+#[test]
+fn reports_count_each_guarded_statement_emitted_for_a_native_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("out.qasm");
+    for (body, options, expected) in [
+        (
+            "ccz",
+            &["--to-clifford-t", "--keep-ccx"][..],
+            &["h", "ccx"][..],
+        ),
+        ("cswap", &[][..], &["cx", "ccx"][..]),
+    ] {
+        let src =
+            format!("{HEADER}if(c==1) x q[0]; if(c==1) x q[0]; if(c==1) {body} q[0],q[1],q[2];");
+        let mut args = vec!["-", "-q", "-O1", "--json", "-o", dst.to_str().unwrap()];
+        args.extend_from_slice(options);
+        let run = Tzap::new(&args).stdin(&src).run().ok(&src);
+        let report = Json::parse(&run.stdout);
+        let out = fs::read_to_string(&dst).unwrap();
+        assert_eq!(out.matches("if(c==1)").count(), 3, "{out}");
+        assert_eq!(parse_program(&out).unwrap().gate_count(), 3);
+        assert_eq!(report.at("output/gate_set").strings(), expected);
+        assert_eq!(report.at("metrics/output/gates").as_usize(), 3);
+        assert_eq!(report.at("metrics/output/depth").as_usize(), 3);
+    }
 }
 
 #[test]
@@ -271,7 +395,7 @@ fn comment_text_cannot_change_the_dialect_or_expose_a_false_block_comment() {
         }
     }
     let s =
-        "OPENQASM 2.0; qreg q[1]; barrier q; U(0,0, // text\r /* hidden */\n pi) q; U(0,0,pi) q;";
+        "OPENQASM 2.0; qreg q[1]; barrier q; U(0,0, // text\r\n /* hidden */\n pi) q; U(0,0,pi) q;";
     let out = o3(s);
     assert!(
         out.contains("// text") && out.contains("/* hidden */"),
@@ -292,16 +416,22 @@ fn named_cregs_keep_order_width_and_targets_across_folds() {
     ] {
         let source = format!("{prefix}{core}{suffix}");
         let out = o3(&source);
-        let expected = format!(
-            "{prefix} measure data -> second; s data[0]; measure data[0] -> first[2]; {suffix}"
-        );
+        // The flat writer expands a broadcast into individual measurements.
+        // The program writer retains the original guarded and unguarded statements.
+        let measured = if suffix.is_empty() {
+            "measure data[0] -> second[0]; measure data[1] -> second[1];"
+        } else {
+            "measure data -> second;"
+        };
+        let expected =
+            format!("{prefix} {measured} s data[0]; measure data[0] -> first[2]; {suffix}");
         assert_eq!(
             out.split_whitespace().collect::<Vec<_>>(),
             expected.split_whitespace().collect::<Vec<_>>()
         );
         let p = parse_program(&source).unwrap();
         let c = p.regions().next().unwrap();
-        assert_eq!((c.num_cbits, c.gates().len()), (3, 7));
+        assert_eq!((c.num_cbits(), c.gates().len()), (3, 7));
     }
 }
 
@@ -328,4 +458,64 @@ fn nested_libraries_share_the_builtin_qelib_once() {
     assert_eq!(run.stdout.matches("qelib1.inc").count(), 1);
     assert!(!run.stdout.contains("pair q;"), "{}", run.stdout);
     parse_program(&run.stdout).unwrap();
+}
+
+#[test]
+fn large_distributed_angle_remains_readable_in_both_writers() {
+    let expr = "(sin(1)+sin(2))*1.0000000000000002^1100";
+    for prefix in ["", "barrier q; h q[0]; h q[0];"] {
+        let source =
+            format!(r#"OPENQASM 2.0; include "qelib1.inc"; qreg q[1]; {prefix} rz({expr}) q[0];"#);
+        let args = ["-", "-O1", "-o", "-", "-q"];
+        let text = Tzap::new(&args).stdin(&source).run().ok("first run").stdout;
+        let again = Tzap::new(&args).stdin(&text).run().ok("reparse").stdout;
+        assert_eq!(again, text);
+        assert!(text.contains("rz("));
+    }
+}
+
+#[test]
+fn unchanged_builtin_text_reports_its_original_gate_set() {
+    use tzap::optimize::{Level, Options};
+    let src = "OPENQASM 2.0; qreg q[1]; barrier q; U(pi/2,0,pi) q[0];";
+    let program = parse_program(src).unwrap();
+    let output = program
+        .optimize(&Options {
+            level: Level::O1,
+            decompose_rotations: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(output.qasm, src);
+    assert_eq!(output.gate_set, program.gate_set());
+    assert_eq!(output.report.output.gates, 2);
+}
+
+#[test]
+fn comment_terminators_must_be_unambiguous() {
+    for end in ["\n", "\r\n"] {
+        let src = format!("{HEADER}x q[0]; // note{end}x q[0];\n");
+        assert_eq!(parse(&src).unwrap().gates().len(), 2);
+        parse_program(&src).unwrap();
+    }
+    let src = format!("{HEADER}x q[0]; // note\rx q[0];\n");
+    assert!(parse(&src).is_err());
+    assert!(parse_program(&src).is_err());
+}
+
+#[test]
+fn reject_ambiguous_operands_and_shadowed_forward_references() {
+    for stmt in [
+        "reset q[0],q[1];",
+        "x q[00];",
+        "measure q[0],q[1] -> c[0],c[1];",
+    ] {
+        let src = format!("{HEADER}{stmt}");
+        assert!(parse(&src).is_err(), "{src}");
+        assert!(parse_program(&src).is_err(), "{src}");
+    }
+    for definition in ["gate swap a,b { x a; }", "opaque swap a,b;"] {
+        let src = format!("{HEADER}gate f a,b {{ swap a,b; }} {definition} f q[0],q[1];");
+        assert!(parse_program(&src).is_err(), "{src}");
+    }
 }

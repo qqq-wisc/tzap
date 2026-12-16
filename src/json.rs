@@ -167,13 +167,15 @@ pub(crate) struct RunInfo<'a> {
     pub(crate) input_path: Option<&'a str>,
     pub(crate) input_bytes: Option<u64>,
     pub(crate) input_qubits: Option<usize>,
+    pub(crate) input_registers: Option<&'a tzap::registers::RegisterLayout>,
+    pub(crate) output_registers: Option<&'a tzap::registers::RegisterLayout>,
     pub(crate) input_gate_set: GateSet,
     pub(crate) parse_seconds: f64,
     /// The output destination as named on the command line: a path, `"-"`
     /// for stdout, or `None` when the circuit was discarded.
     pub(crate) output_path: Option<&'a str>,
     /// Statement names in the emitted QASM (`u1`, not `p`; no `swap`).
-    pub(crate) output_gate_set: Vec<&'static str>,
+    pub(crate) output_gate_set: Vec<&'a str>,
     pub(crate) seconds: f64,
     /// Gate-level optimization was off (`--to-pbc` without `-O*`/`--passes`).
     pub(crate) gate_opts_off: bool,
@@ -266,6 +268,23 @@ fn metrics_value(m: Metrics) -> Value {
         ("rz", Value::Int(m.rz)),
         ("depth", Value::Int(m.depth)),
     ])
+}
+
+fn registers_value(layout: &tzap::registers::RegisterLayout) -> Value {
+    Value::Array(
+        layout
+            .declarations()
+            .iter()
+            .map(|d| {
+                Value::Object(vec![
+                    ("kind", Value::str(d.kind().name())),
+                    ("name", Value::str(d.name())),
+                    ("size", Value::Int(d.size())),
+                    ("offset", Value::Int(d.offset())),
+                ])
+            })
+            .collect(),
+    )
 }
 
 fn gate_set_value(gates: GateSet) -> Value {
@@ -370,6 +389,10 @@ pub(crate) fn render(
                     Value::some(run.input_bytes, |bytes| Value::Int(bytes as usize)),
                 ),
                 ("qubits", Value::some(run.input_qubits, Value::Int)),
+                (
+                    "registers",
+                    Value::some(run.input_registers, registers_value),
+                ),
                 ("gate_set", gate_set_value(run.input_gate_set)),
                 ("parse_seconds", Value::Float(run.parse_seconds)),
             ]),
@@ -379,6 +402,10 @@ pub(crate) fn render(
             Value::Object(vec![
                 ("path", Value::some(run.output_path, Value::str)),
                 ("stdout", Value::Bool(run.output_path == Some("-"))),
+                (
+                    "registers",
+                    Value::some(run.output_registers, registers_value),
+                ),
                 // `null` for PBC output, which has no gates.
                 (
                     "gate_set",

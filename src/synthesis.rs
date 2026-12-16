@@ -325,8 +325,20 @@ fn dyadic(integer: &BigInt, bits: usize, precision: usize) -> FBig<HalfEven> {
     .value()
 }
 
+// The public lower bound applies to the requested gate, before splitting
+// the error budget over a controlled gate's component rotations.
+pub(crate) fn check_epsilon(epsilon: f64) -> Result<(), Failure> {
+    if epsilon < MIN_EPSILON {
+        return Err(Failure::Limit(
+            "certification precision limit: epsilon must be at least 1e-80",
+        ));
+    }
+    Ok(())
+}
+
 /// Returned words have independently verified projective spectral error <= eps.
 pub(crate) fn synthesize(angle: &Angle, epsilon: f64) -> Result<Vec<char>, Failure> {
+    check_epsilon(epsilon)?;
     synthesize_scaled(angle, Scale::Whole, epsilon)
 }
 pub(crate) fn synthesize_scaled(
@@ -334,11 +346,6 @@ pub(crate) fn synthesize_scaled(
     scale: Scale,
     epsilon: f64,
 ) -> Result<Vec<char>, Failure> {
-    if epsilon < MIN_EPSILON {
-        return Err(Failure::Limit(
-            "certification precision limit: epsilon must be at least 1e-80",
-        ));
-    }
     let cache = VERIFIED_WORDS.get_or_init(|| Mutex::new(VecDeque::new()));
     if let Some((_, _, _, word)) = cache.lock().unwrap_or_else(|e| e.into_inner()).iter().find(
         |(prior, prior_scale, bound, _)| {

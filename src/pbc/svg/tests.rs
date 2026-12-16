@@ -4,10 +4,10 @@ use crate::pbc::{PauliAngle, to_pbc};
 
 #[test]
 fn draws_boxes_letters_tabs_and_frame() {
-    let circuit = Circuit {
-        num_qubits: 3,
-        num_cbits: 1,
-        gates: vec![
+    let circuit = Circuit::from_gates(
+        3,
+        1,
+        vec![
             Gate::h(0),
             Gate::cnot {
                 control: 0,
@@ -17,7 +17,8 @@ fn draws_boxes_letters_tabs_and_frame() {
             Gate::tdg(1),
             Gate::measure { qubit: 2, cbit: 0 },
         ],
-    };
+    )
+    .unwrap();
     let pbc = to_pbc(&circuit, None).unwrap();
     let svg = pbc.to_svg().unwrap();
     assert!(svg.starts_with("<svg") && svg.trim_end().ends_with("</svg>"));
@@ -176,6 +177,7 @@ fn measure(row: usize, cbit: &str) -> Item {
         Kind::Measure {
             negative: false,
             target: Some(cbit.into()),
+            label: format!("m{row}/{cbit}"),
         },
     )
 }
@@ -209,5 +211,25 @@ fn packed_conditional_rotations_follow_the_measurements_they_read() {
         program_columns(3, &items, true),
     ] {
         assert_eq!(columns, [0, 1, 2]);
+    }
+}
+
+#[test]
+fn target_labels_identify_measurements_even_when_the_destination_is_hidden() {
+    let mut c = PbcCircuit::new(3, 1);
+    let z1 = c.z(1).unwrap();
+    let z0 = c.z(0).unwrap();
+    let x2 = c.x(2).unwrap();
+    let first = c.measure(z1, Some(0)).unwrap();
+    c.measure(z0, None).unwrap();
+    c.conditional_rotate(x2, PauliAngle::new(4), first).unwrap();
+    let svg = c
+        .to_svg_with(SvgOptions {
+            show_targets: true,
+            ..Default::default()
+        })
+        .unwrap();
+    for label in [">m0/c0</text>", ">m1</text>", ">if m0</text>"] {
+        assert!(svg.contains(label), "{label}");
     }
 }

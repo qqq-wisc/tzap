@@ -643,11 +643,27 @@ fn sum_factors_have_one_representation_however_scaled() {
     let reparsed = ctx.parse(&printed).unwrap();
     assert_eq!(reparsed, a, "{printed} reparsed as {reparsed}");
     assert_eq!(ctx.prove_equal(&a, &reparsed).unwrap(), Proof::Proven);
-    same(&mut ctx, "(sin(1)+cos(1))*(2*sin(2))", "2*(sin(1)+cos(1))*sin(2)");
-    same(&mut ctx, "(sin(1)+cos(1))*(2*sin(2))", "(2*sin(1)+2*cos(1))*sin(2)");
-    same(&mut ctx, "(-sin(1)-cos(1))*sin(2)", "-((sin(1)+cos(1))*sin(2))");
+    same(
+        &mut ctx,
+        "(sin(1)+cos(1))*(2*sin(2))",
+        "2*(sin(1)+cos(1))*sin(2)",
+    );
+    same(
+        &mut ctx,
+        "(sin(1)+cos(1))*(2*sin(2))",
+        "(2*sin(1)+2*cos(1))*sin(2)",
+    );
+    same(
+        &mut ctx,
+        "(-sin(1)-cos(1))*sin(2)",
+        "-((sin(1)+cos(1))*sin(2))",
+    );
     same(&mut ctx, "(2*sin(1)+2*cos(1))^2", "4*(sin(1)+cos(1))^2");
-    same(&mut ctx, "(2*sin(1)+2*cos(1))*(sin(1)+cos(1))", "2*(sin(1)+cos(1))^2");
+    same(
+        &mut ctx,
+        "(2*sin(1)+2*cos(1))*(sin(1)+cos(1))",
+        "2*(sin(1)+cos(1))^2",
+    );
     same(&mut ctx, "(sin(1)/3+cos(1)/3)^-1*(sin(1)+cos(1))", "3");
     for source in [
         "(sin(1)+cos(1))*(2*sin(2))",
@@ -672,7 +688,11 @@ fn decimal_size_limits_apply_to_the_exact_coefficient() {
     assert_eq!(ctx.parse(&format!("{one}e0")).unwrap(), Angle::ONE);
     // Provably oversized magnitudes are still rejected before allocating.
     for source in ["1e20000", "1e-20000", "1e999999999", "5e-999999999"] {
-        assert_eq!(ctx.parse(source), Err(Error::Limit(Resource::Bits)), "{source}");
+        assert_eq!(
+            ctx.parse(source),
+            Err(Error::Limit(Resource::Bits)),
+            "{source}"
+        );
     }
     let over = ctx.parse("2^65536");
     assert_eq!(over, Err(Error::Limit(Resource::Bits)));
@@ -729,7 +749,10 @@ fn square_roots_of_scaled_and_even_powers_simplify() {
     same(&mut ctx, "sqrt(sin(exp(9))^4)", "sin(exp(9))^2");
     // Unknown signs stay unsimplified rather than guessed.
     let x = ctx.parse("sqrt(sin(exp(9))^2)").unwrap();
-    assert!(matches!(x.kind(), Some(NodeKind::Function(Function::Sqrt, _))));
+    assert!(matches!(
+        x.kind(),
+        Some(NodeKind::Function(Function::Sqrt, _))
+    ));
 }
 
 #[test]

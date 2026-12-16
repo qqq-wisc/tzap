@@ -557,6 +557,8 @@ fn clear_cache_leaves_everything_that_is_not_a_murm_alone() {
     warm(Some(dir.path()), &[]);
 
     let murms_dir = dir.path().join(MURMS);
+    let unrelated = murms_dir.join("measurements.bin");
+    fs::write(&unrelated, b"ordinary data").unwrap();
     let stray = murms_dir.join("notes.txt");
     fs::write(&stray, "not a MURM").unwrap();
     let sibling = dir.path().join("something-else.bin");
@@ -566,7 +568,8 @@ fn clear_cache_leaves_everything_that_is_not_a_murm_alone() {
         .run()
         .ok("--clear-cache with strays");
 
-    assert!(murm_files(dir.path()).is_empty());
+    assert_eq!(murm_files(dir.path()), std::slice::from_ref(&unrelated));
+    assert_eq!(fs::read(unrelated).unwrap(), b"ordinary data");
     assert!(stray.exists(), "a non-MURM file must survive");
     assert!(
         sibling.exists(),
@@ -671,4 +674,28 @@ fn a_run_reports_the_same_cache_directory_it_uses() {
     args.extend_from_slice(&TINY);
     let run = isolated(&args).run().ok("--json with no cache location");
     assert!(Json::parse(&run.stdout).get("cache_dir").is_null());
+}
+
+#[test]
+fn cache_actions_reject_circuit_options_before_touching_the_cache() {
+    for action in ["--cache-info", "--clear-cache"] {
+        for args in [
+            &["-o", "out"][..],
+            &["--passes", "CancelGates"],
+            &["-O1"],
+            &["--to-pbc"],
+            &["--superopt-gates", "auto"],
+            &["--epsilon", "1e-10"],
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut flags = vec![action, "--cache-dir", dir.path().to_str().unwrap()];
+            flags.extend_from_slice(args);
+            let result = isolated(&flags).run().failed(action);
+            assert!(
+                result.stderr.contains(action) && result.stderr.contains(args[0]),
+                "{}",
+                result.stderr
+            );
+        }
+    }
 }

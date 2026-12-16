@@ -255,8 +255,12 @@ fn exact_pi_and_long_named_sequences() {
         );
     }
     let mut input = Circuit::new(1);
-    input =
-        Circuit::from_gates(input.num_qubits, input.num_cbits, vec![Gate::t(0); 10000]).unwrap();
+    input = Circuit::from_gates(
+        input.num_qubits(),
+        input.num_cbits(),
+        vec![Gate::t(0); 10000],
+    )
+    .unwrap();
     for pass in [
         &PhaseFoldRand as &dyn Pass,
         &PhaseFoldPauli,

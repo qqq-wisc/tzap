@@ -26,7 +26,14 @@ impl<'a> Scanner<'a> {
     fn comment(&mut self) -> Result<bool, String> {
         let rest = &self.source[self.pos..];
         let length = if rest.starts_with("//") {
-            rest.find(['\n', '\r']).unwrap_or(rest.len())
+            let end = rest.find(['\n', '\r']).unwrap_or(rest.len());
+            if rest[end..].starts_with('\r') && !rest[end..].starts_with("\r\n") {
+                return Err(format!(
+                    "line {}: ambiguous bare carriage return in line comment",
+                    self.line
+                ));
+            }
+            end
         } else if let Some(rest) = rest.strip_prefix("/*") {
             rest.find("*/")
                 .map(|n| n + 4)
@@ -165,32 +172,11 @@ pub(super) fn identifier(s: &str) -> (&str, &str) {
 /// OpenQASM 2 `nninteger`: ASCII digits only, so no sign is accepted.
 pub(super) fn nninteger(s: &str) -> Option<usize> {
     let s = s.trim();
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+    if s.is_empty() || (s.len() > 1 && s.starts_with('0')) || !s.bytes().all(|b| b.is_ascii_digit())
+    {
         return None;
     }
     s.parse().ok()
 }
 
-pub(super) fn valid_name(s: &str) -> bool {
-    s.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        && !matches!(
-            s,
-            "gate"
-                | "opaque"
-                | "qreg"
-                | "creg"
-                | "measure"
-                | "reset"
-                | "include"
-                | "barrier"
-                | "if"
-                | "pi"
-                | "sin"
-                | "cos"
-                | "tan"
-                | "exp"
-                | "ln"
-                | "sqrt"
-        )
-}
+pub(super) use crate::registers::valid_name;

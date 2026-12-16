@@ -8,7 +8,7 @@ mod tests;
 #[derive(Clone, Copy, Debug)]
 pub struct TextOptions {
     /// Sparse expansion work budget: roots, reachable nodes, and factors
-    /// copied, multiplied, or emitted. Unrelated nodes and identity wires cost nothing.
+    /// copied, multiplied, or emitted. Unrelated nodes and untouched frame rows cost nothing.
     pub max_expansion_cells: usize,
 }
 
@@ -46,7 +46,8 @@ impl PbcCircuit {
         }
         let mut text = format!(
             "pbc 0.1\nqubits {}\nregisters {}\n",
-            self.num_qubits, self.num_cbits
+            self.num_qubits(),
+            self.num_cbits()
         );
         let used = self.visit_axes(options.max_expansion_cells, |op, phase, factors| {
             let sign = match phase {

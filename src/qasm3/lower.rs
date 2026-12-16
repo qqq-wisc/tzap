@@ -55,7 +55,10 @@ impl<'a> Builder<'a> {
         circuit.gates = b.gates;
         let mut shadowed = GateSet::EMPTY;
         for name in &scope.blocked {
-            if let Some(kind) = crate::circuit::GateKind::parse(name)
+            // A native CCZ is always printed as ctrl(2) @ z. A local
+            // gate named ccz cannot capture that spelling.
+            if *name != "ccz"
+                && let Some(kind) = crate::circuit::GateKind::parse(name)
                 && kind != crate::circuit::GateKind::Custom
             {
                 shadowed.insert(kind)
@@ -249,6 +252,13 @@ impl Program<'_> {
     ) -> Result<(), String> {
         let mut builder = Builder::default();
         let mut declared = HashSet::new();
+        // Check the whole global namespace, including declarations before
+        // the include and the import inserted by strict conversion.
+        let imports_standard = global
+            && (scope.standard
+                || block
+                    .iter()
+                    .any(|s| matches!(s.kind, Kind::Include("stdgates.inc"))));
         for stmt in block {
             let line_error = |msg: String| {
                 format!(
@@ -279,10 +289,22 @@ impl Program<'_> {
                     continue;
                 }
             }
-            if let Some(name) = stmt.kind.binding()
-                && !declared.insert(name)
-            {
-                return Err(line_error(format!("duplicate declaration '{name}'")));
+            if let Some(name) = stmt.kind.binding() {
+                if global && name == "U" {
+                    return Err(line_error(
+                        "declaration 'U' conflicts with a standard gate".into(),
+                    ));
+                }
+                if (imports_standard || matches!(stmt.kind, Kind::Definition(_)))
+                    && operation::is_standard(name)
+                {
+                    return Err(line_error(format!(
+                        "declaration '{name}' conflicts with a standard gate from stdgates.inc"
+                    )));
+                }
+                if !declared.insert(name) {
+                    return Err(line_error(format!("duplicate declaration '{name}'")));
+                }
             }
             if let Kind::Measure { q, dest, plain } = &stmt.kind {
                 if let Some(qs) = scope.resolve(q, true).map_err(&line_error)? {
@@ -388,33 +410,13 @@ impl Program<'_> {
                     }
                 }
                 Kind::Definition(def) => {
-                    if self.strict && operation::signature(def.name).is_none() {
+                    // ccz and cu1 are shortcuts, not library declarations.
+                    // A user definition takes precedence even if its body
+                    // cannot be expanded by the optimizer.
+                    if self.strict {
                         self.overrides.push((stmt.span.clone(), String::new()));
                     }
-                    if let Some((params, arity)) = operation::signature(def.name) {
-                        if scope.blocked.contains(def.name) {
-                            continue;
-                        }
-                        if (params, arity) != (def.params.len(), def.qubits.len()) {
-                            return Err(line_error(format!(
-                                "incompatible redefinition of '{}': expected {params} parameters and {arity} operands",
-                                def.name
-                            )));
-                        }
-                        if !scope.standard
-                            && def.name != "U"
-                            && let Some(hidden) = block
-                                .iter()
-                                .filter_map(|s| s.kind.binding())
-                                .find(|name| operation::is_standard(name))
-                        {
-                            return Err(line_error(format!(
-                                "cannot supply internal '{}': stdgates.inc would conflict with '{hidden}'",
-                                def.name
-                            )));
-                        }
-                        self.override_definition(stmt, def.name, &mut scope);
-                    } else if scope.blocked.insert(def.name) && !stmt.annotated {
+                    if scope.blocked.insert(def.name) && !stmt.annotated {
                         if let Some(template) = Template::compile(def, &scope, self.strict) {
                             scope
                                 .definitions
@@ -429,7 +431,9 @@ impl Program<'_> {
                     let n = scope.declare(d, stmt.span.start + 1).map_err(&line_error)?;
                     if global {
                         self.unresolved_widths |= n == 0 && matches!(d.ty, "qubit" | "qreg");
-                        self.num_qubits = self.num_qubits.saturating_add(n)
+                        self.num_qubits = self.num_qubits.checked_add(n).ok_or_else(|| {
+                            line_error("total qubit count exceeds supported range".into())
+                        })?;
                     }
                 }
                 Kind::Alias(name, s) => scope.alias(name, s, self.v31).map_err(&line_error)?,

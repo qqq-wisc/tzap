@@ -16,6 +16,50 @@ circuit.apply(Gate::t(0));
 To use `measure` gates, allocate classical bits with
 `Circuit::with_cbits(num_qubits, num_cbits)` instead of `Circuit::new`.
 
+### Named registers and construction
+
+OpenQASM 2 circuits retain all `qreg` and `creg` declarations in source order,
+including unused and zero-width registers. Each kind has its own sequence
+of wire numbers. The first classical bit has ID 0 regardless of the number
+of qubits declared before it. A register's offset is the sum of earlier
+widths of the same kind.
+
+```rust
+use tzap::{circuit::{Circuit, Gate}, qasm, registers::RegisterSpec};
+
+let mut circuit = Circuit::from_registers([
+    RegisterSpec::quantum("data", 2),
+    RegisterSpec::classical("flag", 1),
+    RegisterSpec::quantum("work", 1),
+])?;
+circuit.apply(Gate::measure { qubit: 2, cbit: 0 });
+let layout = circuit.register_layout();
+assert_eq!(layout.quantum(2).unwrap().to_string(), "work[0]");
+assert!(circuit.try_to_qasm()?.contains("measure work[0] -> flag[0];"));
+assert!(qasm::try_serialize_flattened(&circuit)?.contains("measure q[2] -> c[0];"));
+# Ok::<(), Box<dyn std::error::Error>>(())
+```
+
+**Rust migration** — Read `circuit.num_qubits()` and `circuit.num_cbits()`
+through methods. The former public count fields could drift from the
+declarations. Use `Circuit::from_gates` for a conventional circuit or
+`Circuit::from_registers` for named storage. Read operations with `gates()`.
+The conventional constructors create `q` and, for positive classical widths,
+`c`. Use `try_new` and `try_with_cbits` to reject totals above `u32::MAX`
+at construction.
+
+`register_layout().declarations()` lists the kind, name, size and offset of
+each register. `quantum(id)` and `classical(id)` return a declaration and
+local index, or `None` for an invalid ID. Passes share the immutable layout.
+Use `empty_like()` to clear the operations while retaining every declaration.
+`with_gates(gates)` and `Circuit::from_parts(circuit.shared_layout(), gates)`
+check operand bounds and distinctness. `apply` and `from_gates` check
+distinctness only. Use `validate_operands()` to check bounds separately.
+
+`qasm::serialize_flattened` and `qasm::try_serialize_flattened` deliberately
+combine each space into a conventional register without changing wire IDs.
+Neither modifies the original circuit.
+
 ### Supported gates
 
 | Gate | Constructor |
@@ -93,6 +137,18 @@ possible, and rejects unsupported conversions. Explicit lossy export records
 uncertified conversions. Certified rotation synthesis encloses the whole
 expression before independently verifying the resulting gate word.
 
+An external reader that evaluates each arithmetic step in binary64 can
+round an exact QASM expression differently. Use `tzap::qasm::serialize_sdk`
+when exporting to such a reader. For exact QASM output, the writer can
+retain the original angle expression if expanding it would exceed the
+default reader's limits. If a proposed fold would make the parameter
+unreadable, the pass keeps the original gates.
+
+Use LF or CRLF for line endings. A lone carriage return in a `//` comment
+is ambiguous across readers and is rejected. Register sizes and indices use
+decimal integers without leading zeros. Each reset or measurement takes one
+quantum operand, which may be a whole register.
+
 Parse from and convert to OpenQASM 2.0. `from_qasm` returns
 `Result<Circuit, String>`:
 
@@ -110,12 +166,23 @@ let circuit = Circuit::from_qasm("
 let qasm_string = circuit.to_qasm();
 ```
 
+Use `circuit.try_to_qasm()` for a structured `qasm::QasmWriteError` or
+`tzap::qasm::try_serialize(&circuit)` for a string error. Both check operands,
+register widths above `u32::MAX`, runtime symbols and angles that the default
+OpenQASM 2 reader cannot represent. The convenience methods
+`Circuit::to_qasm` and `tzap::qasm::serialize` panic in those cases. To keep
+runtime declarations in scope, rewrite the surrounding OpenQASM 3 program.
+
 The parser accepts every gate above, including `u1` for P and `cu1` for CP.
 Serialization emits those QASM 2 aliases and expands SX, SWAP, and CSWAP
 exactly. CRX and CRY serialize as basis changes around CRZ, retaining the
 original checked angle without half-angle rounding. Only names from the
-original `qelib1.inc` are written; `tzap::qasm::for_each_emitted` and
-`emitted_gate_names` expose the exact statements, and metrics count them.
+original `qelib1.inc` are needed for these expansions. Gate metrics
+use `tzap::qasm::for_each_emitted_in` to account for the circuit's layout. For a standalone circuit
+whose register names conflict with that library, exact export uses built-in
+`U` and `CX` instead. Numeric SDK export can reject those names when a gate
+requires a library definition. A register named `ccz` makes the writer
+expand CCZ as H, CCX, H. `emitted_gate_names` accounts for these cases.
 
 The QASM parser accepts `ccz` as a native circuit gate. `DecomposeToffoli`
 lowers both `ccx` and `ccz` to Clifford+T.
@@ -131,14 +198,16 @@ Custom `gate` definitions are fully inlined into existing `Gate` variants before
 optimization. Parameterized bodies can call earlier definitions using scoped
 formal parameters and qubits. All unitary calls support whole-register
 broadcasting. `U`, `CX`, `u1`, `u2`, `u3`, and `id` lower to the existing basis;
-serialization emits flat QASM without definitions. No `Circuit` fields change.
+serialization inlines the bodies and retains register declarations.
 
 `tzap::qasm::parse_with_limits(source, ParseLimits)` exposes expansion budgets.
 Defaults are custom call depth 256, expression nesting 256, ten million emitted
 operations from custom calls or native register broadcasts, and twenty million
 work units. Each call visit, bound qubit, bound parameter, and expression
 opcode consumes one unit; cached constant expressions cost one unit instead.
-These calls share budgets; even identity broadcasts consume work. Alias checks
+Whole-register measurement and reset share these budgets with gate calls.
+Each expanded measurement or reset costs one gate and one unit of work.
+Even identity broadcasts consume work. Alias checks
 run once before broadcasting rather than per lane. Explicit indexed native
 statements are not capped. Checks and fallible
 reservation happen before implicit expansion. Angles use exact symbolic
@@ -156,6 +225,9 @@ measurement stays intact because evaluating the guard again after writing
 one bit could change the result. Adjacent guarded gates must have the same
 guard to share a region. Barriers and opaque calls separate regions.
 For trusted imports, call `qasm::resolve_includes(source, directories)` first.
+Gate definitions using standard `qelib1.inc` names are rejected even without
+an explicit import. The program writer also rejects a register name that
+would conflict with an import required by Clifford+T conversion.
 
 ```rust
 use tzap::{qasm, optimize::{Level, Options}};
@@ -177,9 +249,18 @@ assert!(out.qasm.contains("barrier q;"));
 
 Both versions use `tzap::program::Program` and `tzap::program::Output`.
 For compatible 2.0 input, the CLI and Python use the flat circuit path.
-When a measurement uses a nonstandard classical register layout, they
-use the program writer to preserve register names and sizes. PBC conversion
-continues to use the flat reader.
+A 2.0 program exposes its complete declaration list via
+`Program::register_layout()`. Individual regions use compact local IDs.
+The CLI reports `input.registers` and `output.registers` as ordered records
+with `kind` (`quantum` or `classical`), `name`, `size` and `offset`.
+An empty declaration list is `[]`. OpenQASM 3 uses `null` because scopes
+and dynamic widths need not define a single global layout.
+
+PBC conversion shares the layout via `PbcCircuit::register_layout()`.
+PBC 0.1 text and diagrams use numeric IDs. Adding `--visualize-pbc`
+preserves the QASM layout.
+For rewritten 2.0 regions, the report counts expanded operations as emitted.
+For example, a guarded CCZ becomes three guarded gates (H, CCX, H).
 
 ## OpenQASM 3 programs
 
@@ -244,10 +325,17 @@ that body even if the replacement contains zero or several gates.
   The default synthesis basis can reuse these calls as replacements.
   Use `qasm3::parse_with_options(source, true)` to expand eligible calls
   before the passes. A modified custom call stays intact.
-  Internal gates take precedence on a name conflict. Check `Program::warnings()`
-  for the names and lines of ignored definitions.
-  Timed statements, boxes, calibration bodies, and calibrated gate names
-  are preserved. Subroutines stay intact when the source uses `durationof`
+  Definitions of `U` and standard library gates are rejected even without
+  an explicit import. Local definitions of `ccz` and `cu1` take precedence
+  over the corresponding shortcuts. A recognized CCZ implementation can
+  still use the native CCZ representation.
+  Gate and `defcal` declarations must be global. The frontend checks all
+  global bindings for conflicts with explicit or inserted `stdgates.inc`
+  imports, regardless of declaration order.
+  Ordinary optimization preserves timed statements, boxes, calibration
+  bodies, and calibrated gate names. Strict Clifford+T conversion rejects
+  programs with `defcal` because it cannot verify their calibrated behavior.
+  Subroutines stay intact when the source uses `durationof`
   or a box with a specified duration.
 - The frontend provides `stdgates.inc`. For trusted external files, call
   `qasm3::resolve_includes(source, directories)` and pass the returned text
@@ -258,6 +346,8 @@ that body even if the replacement contains zero or several gates.
 - This is a source optimizer. It checks syntax and resolved gate operands
   but leaves general classical type checking, external linking, and scheduling
   to the target compiler. Decomposition applies only to eligible regions.
+  Strict Clifford+T output also checks statically resolvable operands in
+  boxes and annotated scopes, including aliases and broadcast lanes.
   PBC conversion and visualization reject OpenQASM 3 input.
 
 ### Parameters and reporting
@@ -276,10 +366,16 @@ floating-point arithmetic that can round. Casts, calls, and unsupported
 arithmetic stay in source. This model does
 not simulate target-specific floating-point or gate-binding rounding.
 
+A `Program::rewrite_regions` callback must preserve the region's symbol
+bindings. It may return symbolic P, Rx, Ry and Rz gates. Symbolic controlled
+rotations are rejected because modular angle arithmetic can change a
+relative phase on the control.
+
 Before using a floating-point gate argument, tzap compares its exact value
 with binary64 evaluation in source order. The allowed difference is one
 binary64 spacing at a full turn (2⁻⁵⁰ radians). If the bound exceeds that
-limit, the gate stays in the source. The writer applies the same check to
+limit, the gate stays in the source. This check also covers arithmetic
+inside custom gate bodies after argument binding. The writer applies the same check to
 emitted parameters and keeps the input region on failure. This check is
 per parameter and provides no bound on accumulated program error.
 
@@ -296,7 +392,16 @@ Counts are static. They sum the native operations in each region once,
 plus resolved measurements and resets outside those regions. Opaque statements do not contribute
 to those counts. Depth sums local depths and does not estimate scheduled
 latency. The CLI's JSON report adds `openqasm3.regions` and
-`openqasm3.metrics`. Python's `optimize_qasm` returns the same static metrics.
+`openqasm3.metrics`. For conversion, input counts and gate sets describe
+the regions after binding custom gates for the requested target. Use
+`Version::parse_for_optimization` to inspect those regions in Rust.
+Python's `optimize_qasm` returns the same static metrics.
+
+For both OpenQASM versions, the CLI's JSON `output.gate_set` lists names
+from executable statements in the output, excluding gate definitions.
+For example, it distinguishes `u1` from `p` and retains modifiers such as
+`ctrl(2) @ z`. The native `Output::gate_set` in Rust tracks the operations
+used for optimization and basis checks.
 
 ## Optimizing
 
@@ -326,7 +431,7 @@ CCX/CCZ, CZ, or Rz decomposition.
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `level` | `Level::O3` | `O1` (cancel + phase-fold), `O2` (adds SuperOpt, 2 rounds), `O3` (same, to a fixpoint), `Osuper` (`O3` with the bigger SuperOpt bounds) |
-| `passes` | `None` | An explicit `Vec<PassName>` pipeline, replacing `level`'s |
+| `passes` | `None` | An explicit `Vec<PassName>` pipeline overrides `level`. List decompositions as passes and leave the selective decomposition flags off |
 | `fixpoint` | `false` | Repeat until the gate count stops falling. Only consulted for pipelines that aren't already fixpoint loops (`passes`, or `O1`) |
 | `decompose_rotations` | `false` | Decompose P, Rz/Rx/Ry, CP, and CRz/CRx/CRy into Clifford+T |
 | `decompose_rz` | `false` | Compatibility alias for `decompose_rotations` |
@@ -373,8 +478,10 @@ eliminate this risk.
 Explicit `DecomposeRotations` requests permit approximation of complete symbolic
 input angles. An integer interval evaluator bounds target conversion and reduction;
 an independent verifier checks the resulting gate words, including full controlled
-operators. Epsilon is a positive finite binary64 per-input-gate spectral bound;
-requests below `1e-80` or beyond evaluator resource limits fail explicitly. Summed
+operators. Epsilon is a positive finite binary64 spectral bound per input gate.
+Exact decompositions take priority. Approximation requests below `1e-80` or
+beyond evaluator resource limits fail explicitly. The lower bound applies to
+the whole gate before splitting a controlled rotation into terms. Summed
 bounds cover synthesis error, and the existing probabilistic matching contract
 remains separate. Exact folds add no arithmetic rounding.
 `DecomposeRotations::try_run` and the optimizer return errors when certification fails; the infallible `Pass` adapter
@@ -391,6 +498,10 @@ The post-decomposition MURM basis excludes every gate family requested for
 decomposition, including gates named in an explicit `superopt_gates` basis.
 Within an explicit `passes` pipeline, `Auto` is resolved independently at each
 SuperOpt occurrence from the circuit produced by the preceding passes.
+After `DecomposeCz` or `DecomposeToffoli`, later SuperOpt passes exclude CZ
+or the CCX and CCZ family respectively, including in later fixpoint rounds.
+In a preset pipeline with rotation decomposition enabled, a final synthesis
+step lowers any numeric rotations exposed by cancellation of runtime symbols.
 
 ### Reporting progress
 
@@ -574,8 +685,8 @@ expensive part — breadth-first enumeration over the gate library, bounded by
    `cache_dir()` reports the location in force, `cache_entries()` lists what
    is cached, and `clear_cache()` deletes it. Pre-MURM synthesis tables under
    `~/.tzap/superopt-tables/` use an incompatible format and are not read as
-   MURMs. `clear_cache()` only removes current MURM files; obsolete tables may
-   be deleted manually.
+   MURMs. Both listing and clearing require a recognized filename and a
+   matching current MURM header. Obsolete tables may be deleted manually.
 
 `SuperOpt` also implements `tzap::pass::Pass`. Chain `.without_subcircuits()` when
 only the optimized circuit is needed, to skip retaining per-window diagnostics.

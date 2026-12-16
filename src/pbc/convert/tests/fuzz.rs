@@ -82,7 +82,7 @@ pub(super) fn random_circuit(seed: u64) -> (Circuit, StdRng) {
 
 fn fuzz_case(seed: u64) -> usize {
     let (c, _) = random_circuit(seed);
-    let (n, native_mask) = (c.num_qubits, (seed >> 2) & 7);
+    let (n, native_mask) = (c.num_qubits(), (seed >> 2) & 7);
     let result = std::panic::catch_unwind(|| check(&c));
     assert!(
         result.is_ok(),
@@ -138,9 +138,9 @@ pub(super) fn fuzz_range(default_count: u64, default_seed: u64) -> (u64, u64) {
 /// value must survive. Four-qubit circuits get one measurement, keeping exact
 /// Choi blocks within the oracle's limits.
 pub(super) fn random_measured_circuit(seed: u64) -> (Circuit, Vec<bool>) {
-    let (mut c, mut rng) = random_circuit(seed);
-    let n = c.num_qubits;
-    c.num_cbits = n + 1;
+    let (c, mut rng) = random_circuit(seed);
+    let n = c.num_qubits();
+    let mut c = Circuit::from_gates(n, n + 1, c.into_gates()).unwrap();
     let count = if n == 4 { 1 } else { rng.gen_range(1..=3) };
     for _ in 0..count {
         let position = rng.gen_range(0..=c.gates.len());
@@ -150,7 +150,7 @@ pub(super) fn random_measured_circuit(seed: u64) -> (Circuit, Vec<bool>) {
         };
         c.gates.insert(position, measure);
     }
-    let initial = (0..c.num_cbits).map(|_| rng.gen_bool(0.5)).collect();
+    let initial = (0..c.num_cbits()).map(|_| rng.gen_bool(0.5)).collect();
     (c, initial)
 }
 
@@ -256,7 +256,7 @@ fn o3_case(seed: u64) -> (bool, bool) {
     let plain = to_pbc(&circuit, None).unwrap();
     // The initial store only affects bits the circuit never writes: check
     // all zeros and one random store. The reference is computed once.
-    let stores = [vec![false; circuit.num_cbits], random_store];
+    let stores = [vec![false; circuit.num_cbits()], random_store];
     let limits = ChannelLimits::default();
     let reference_channels: Vec<_> = if measured {
         stores

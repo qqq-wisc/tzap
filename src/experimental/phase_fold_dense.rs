@@ -10,7 +10,7 @@ use crate::angle::{Angle, AngleContext};
 use crate::circuit::{Circuit, Gate, Qubit};
 use crate::pass::{Pass, PassState};
 
-use super::{is_region_barrier, LivePhase};
+use super::{LivePhase, is_region_barrier};
 
 #[derive(Clone, Debug)]
 struct DenseParity {
@@ -64,17 +64,20 @@ impl Pass for PhaseFoldDense {
     }
 }
 
-/// Return `(variables, u64_words)` for the dense exact representation.
+/// Return the peak (variables, u64 words per parity) in a single region.
+/// Parity keys never cross a region barrier, so their bit positions can be reused.
 pub fn bitvec_dimensions(circuit: &Circuit) -> (usize, usize) {
-    let mut variables = circuit.num_qubits;
+    let mut variables = circuit.num_qubits();
+    let mut peak = variables;
     for gate in &circuit.gates {
         if matches!(gate, Gate::h(_) | Gate::ccx { .. }) {
-            variables += 1;
+            variables = variables.saturating_add(1);
+            peak = peak.max(variables);
         } else if is_region_barrier(gate) {
-            variables += circuit.num_qubits;
+            variables = circuit.num_qubits();
         }
     }
-    (variables, variables.div_ceil(64))
+    (peak, peak.div_ceil(64))
 }
 
 /// Free-function form of [`PhaseFoldDense`].
@@ -84,8 +87,13 @@ pub fn phase_fold_dense(circuit: &Circuit) -> Circuit {
 
 fn phase_fold_dense_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> Circuit {
     let (variables, words) = bitvec_dimensions(circuit);
+    // Avoid a quadratic allocation for wide registers even in one region.
+    const MAX_DENSE_BYTES: usize = 64 * 1024 * 1024;
+    if words.saturating_mul(circuit.num_qubits()) > MAX_DENSE_BYTES / size_of::<u64>() {
+        return super::phase_fold_sparse::phase_fold_sparse_with_context(circuit, ctx);
+    }
     let mut next_variable = 0;
-    let mut qubits: Vec<DenseParity> = (0..circuit.num_qubits)
+    let mut qubits: Vec<DenseParity> = (0..circuit.num_qubits())
         .map(|_| {
             let parity = DenseParity::fresh(words, next_variable);
             next_variable += 1;
@@ -97,7 +105,22 @@ fn phase_fold_dense_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> C
     let mut skip = vec![false; circuit.gates.len()];
     let mut emit_at: Vec<Option<(Qubit, Angle)>> = vec![None; circuit.gates.len()];
 
+    let mut fresh = true;
     for (idx, gate) in circuit.gates.iter().enumerate() {
+        if is_region_barrier(gate) {
+            if !fresh {
+                groups.clear();
+                for (i, parity) in qubits.iter_mut().enumerate() {
+                    parity.coefficients.fill(0);
+                    parity.coefficients[i / 64] = 1u64 << (i % 64);
+                    parity.negated = false;
+                }
+                next_variable = circuit.num_qubits();
+                fresh = true;
+            }
+            continue;
+        }
+        fresh = false;
         match gate {
             Gate::t(q) => record_angle(
                 &qubits,
@@ -174,17 +197,10 @@ fn phase_fold_dense_with_context(circuit: &Circuit, ctx: &mut AngleContext) -> C
                 next_variable += 1;
             }
             Gate::reset(q) => qubits[*q as usize] = DenseParity::zero(words),
-            gate if is_region_barrier(gate) => {
-                groups.clear();
-                for parity in &mut qubits {
-                    *parity = DenseParity::fresh(words, next_variable);
-                    next_variable += 1;
-                }
-            }
             _ => unreachable!("all gate variants are covered"),
         }
     }
-    debug_assert_eq!(next_variable, variables);
+    debug_assert!(next_variable <= variables);
 
     for phase in &live {
         if phase.angle.projective_identity() {

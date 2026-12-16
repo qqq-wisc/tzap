@@ -144,7 +144,7 @@ fn cnot_min_with_state(
     let max_qubits = max_qubits.clamp(1, MAX_CHUNK_QUBITS);
     let max_terms = max_terms.max(1);
     let mut output = circuit.empty_like();
-    let mut chunk = Chunk::new(circuit.num_qubits, max_qubits, max_terms);
+    let mut chunk = Chunk::new(circuit.num_qubits(), max_qubits, max_terms);
     std::mem::swap(&mut chunk.angles, &mut state.angles);
 
     for gate in &circuit.gates {
@@ -167,7 +167,7 @@ fn cnot_min_with_state(
 #[cfg(test)]
 fn cnot_min_unbounded(circuit: &Circuit) -> Circuit {
     let mut output = circuit.empty_like();
-    let mut chunk = Chunk::new(circuit.num_qubits, MAX_CHUNK_QUBITS, MAX_CHUNK_TERMS);
+    let mut chunk = Chunk::new(circuit.num_qubits(), MAX_CHUNK_QUBITS, MAX_CHUNK_TERMS);
     chunk.bounded = false;
     for gate in &circuit.gates {
         if let Some(passthrough) = chunk.feed(gate, &mut output) {
@@ -286,6 +286,28 @@ impl Chunk {
         self.qubits.len() + fresh <= self.max_qubits
     }
 
+    // For two distinct wires the parities are independent, so the
+    // individual keys and their XOR are three distinct possible insertions.
+    fn admits_cz_terms(&self, operands: &[Qubit]) -> bool {
+        if self.terms.len() + 3 <= self.max_terms {
+            return true;
+        }
+        let mut next = self.qubits.len();
+        let mut parity = |q: Qubit| match self.local[q as usize] {
+            usize::MAX => {
+                next += 1;
+                1u128 << (next - 1)
+            }
+            i => self.parity[i],
+        };
+        let (a, b) = (parity(operands[0]), parity(operands[1]));
+        let fresh = [a, b, a ^ b]
+            .iter()
+            .filter(|key| !self.terms.contains_key(*key))
+            .count();
+        self.terms.len() + fresh <= self.max_terms
+    }
+
     /// Absorb `gate`. Returns `Some(gate)` when the caller should emit it
     /// verbatim instead: either it is outside the CNOT-dihedral fragment (the
     /// block having been flushed first), or it is wider than the qubit cap
@@ -329,7 +351,9 @@ impl Chunk {
             }
         };
 
-        if !self.admits(operands) {
+        if !self.admits(operands)
+            || (matches!(gate, Gate::cz { .. }) && !self.admits_cz_terms(operands))
+        {
             // An empty block that still cannot take the gate never will:
             // flushing again would free nothing and loop forever. Let it
             // through untouched, which is sound precisely because there is no
@@ -399,9 +423,21 @@ impl Chunk {
         if self.arithmetic_failed {
             return;
         }
-        let complex = angle.expression_depth() > 1
-            || self.terms.get(&p).is_some_and(|a| a.expression_depth() > 1)
-            || (!self.accumulations.is_empty() && self.accumulations.contains_key(&p));
+        // The numeric accumulator distributes coefficients, which would
+        // bypass merge_phases' guard against mixing runtime and literal
+        // angles. Keep symbolic terms on the guarded path and roll back
+        // if they meet a numeric accumulation already in progress.
+        let accumulating = !self.accumulations.is_empty() && self.accumulations.contains_key(&p);
+        if accumulating && angle.has_symbols() {
+            self.arithmetic_failed = true;
+            return;
+        }
+        let prior = self.terms.get(&p);
+        let complex = accumulating
+            || (!angle.has_symbols()
+                && !prior.is_some_and(Angle::has_symbols)
+                && (angle.expression_depth() > 1
+                    || prior.is_some_and(|a| a.expression_depth() > 1)));
         if complex {
             let result = (|| {
                 if !self.accumulations.contains_key(&p) {
@@ -510,7 +546,16 @@ impl Chunk {
                 &mut self.scratch,
             );
         let (new_2q, new_all) = (budget.two_q, budget.gates.len());
-        let keep = complete && new_all <= old_all && (new_2q, new_all) < (old_2q, old_all);
+        // Accumulation and parity complements can create new parameters
+        // without passing through the pairwise merge guard.
+        let keep = complete
+            && new_all <= old_all
+            && (new_2q, new_all) < (old_2q, old_all)
+            && budget
+                .gates
+                .iter()
+                .filter_map(Gate::angle)
+                .all(crate::qasm::fold_is_exportable);
         let mut buffer = budget.gates;
         for gate in if keep { &buffer } else { &self.original } {
             output.apply(gate.clone());
@@ -1438,7 +1483,7 @@ mod tests {
         });
         let out = cnot_min(&c);
         assert!(out.has_measurement());
-        assert_eq!(out.num_cbits, 1);
+        assert_eq!(out.num_cbits(), 1);
         assert!(matches!(out.gates[1], Gate::measure { qubit: 0, cbit: 0 }));
         assert!(matches!(out.gates[2], Gate::reset(1)));
     }
@@ -1553,6 +1598,23 @@ mod tests {
     }
 
     /// Likewise for a term cap that forces a flush mid-rotation-sequence.
+    #[test]
+    fn cz_checks_all_three_keys_before_changing_the_block() {
+        let mut output = Circuit::new(4);
+        for cap in 1..=6 {
+            let mut chunk = Chunk::new(4, 4, cap);
+            for (control, target) in [(0, 1), (0, 1), (2, 0), (2, 3), (3, 0)] {
+                let gate = Gate::cz { control, target };
+                let skipped = chunk.feed(&gate, &mut output).is_some();
+                assert_eq!(skipped, cap < 3);
+                assert!(chunk.terms.len() <= cap);
+                if skipped {
+                    assert!(chunk.qubits.is_empty());
+                }
+            }
+        }
+    }
+
     #[test]
     fn tight_term_cap_preserves_semantics() {
         let mut rng = TestRng(0x1111_2222_3333_4444);
@@ -1859,7 +1921,7 @@ mod tests {
             let out = cnot_min(&c);
             assert!(out.gates.len() <= c.gates.len(), "case {case}");
             assert!(count_2q(&out.gates) <= count_2q(&c.gates), "case {case}");
-            assert_eq!(out.num_qubits, n);
+            assert_eq!(out.num_qubits(), n);
         }
     }
 

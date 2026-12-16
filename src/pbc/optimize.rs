@@ -123,7 +123,8 @@ pub struct OptimizeStats {
     /// Clifford rotations moved into the output frame.
     pub cliffords_to_frame: usize,
     /// T depth (layers of mutually commuting odd-angle rotations, placed as
-    /// early as possible), when `measure_depth` is set.
+    /// early as possible), when `measure_depth` is set. Each conditional
+    /// odd rotation forms a separate layer at its feed-forward barrier.
     pub t_depth_before: usize,
     pub t_depth_after: usize,
     /// Total Pauli weight of the rotation axes: the number of non-identity
@@ -179,7 +180,7 @@ impl PbcCircuit {
         let rotations = |c: &Self| {
             c.operations
                 .iter()
-                .filter(|op| matches!(op, PbcOp::Rotate { .. }))
+                .filter(|op| !matches!(op, PbcOp::Measure { .. }))
                 .count()
         };
         let mut stats = OptimizeStats {
@@ -187,7 +188,7 @@ impl PbcCircuit {
             rotations_before: rotations(self),
             ..OptimizeStats::default()
         };
-        let n = self.num_qubits;
+        let n = self.num_qubits();
         let (roots, frame_rows) = self.optimization_roots();
         let operation_count = self.operations.len();
         let (axes, records) = pack(&self.arena, n, &roots, options.max_packed_words)?;
@@ -234,7 +235,7 @@ impl PbcCircuit {
             stats: &mut stats,
         };
         if options.measure_depth {
-            optimizer.stats.t_depth_before = optimizer.t_depth(&items);
+            optimizer.stats.t_depth_before = optimizer.t_depth(&items, &self.operations);
         }
         // Every input rotation, conditional or not, including zero-angle ones
         // that were not turned into items.
@@ -253,6 +254,16 @@ impl PbcCircuit {
                     Some((AxisKind::of(op)?, optimizer.axes.weight(axis)))
                 }),
         );
+        if options.rounds == 0 {
+            // The packed working set already excludes trivial rotations.
+            // Leave the original operations and frame completely untouched.
+            stats.t_after = stats.t_before;
+            stats.rotations_after = stats.rotations_before;
+            stats.t_depth_after = stats.t_depth_before;
+            stats.weight_after = stats.weight_before;
+            stats.axes_after = stats.axes_before;
+            return Ok(stats);
+        }
         let mut frame_changed = false;
         if options.strategy == Strategy::Litinski {
             frame_changed = optimizer.litinski(&mut items, &mut frame)?;
@@ -286,7 +297,7 @@ impl PbcCircuit {
             frame_changed |= optimizer.stream(&mut items, &mut frame, true)? > 0;
         }
         if options.measure_depth {
-            optimizer.stats.t_depth_after = optimizer.t_depth(&items);
+            optimizer.stats.t_depth_after = optimizer.t_depth(&items, &self.operations);
         }
         optimizer.stats.weight_after = optimizer.weight(&items);
         optimizer.stats.axes_after = AxisWeights::of(items.iter().filter_map(|item| match *item {
@@ -376,7 +387,7 @@ impl PbcCircuit {
     /// cancellations may select extra rows but cannot omit affected ones.
     fn optimization_roots(&self) -> (Vec<PauliRef>, Vec<(usize, bool)>) {
         let mut roots: Vec<_> = self.operations.iter().map(|op| op.axis().0).collect();
-        let mut acted = vec![false; self.num_qubits];
+        let mut acted = vec![false; self.num_qubits()];
         let mut visited = vec![false; self.arena.nodes.len()];
         let mut stack: Vec<usize> = roots.iter().map(|r| r.node).collect();
         while let Some(node) = stack.pop() {
@@ -399,7 +410,7 @@ impl PbcCircuit {
             };
         }
         let mut frame_rows = Vec::new();
-        for q in 0..self.num_qubits as u32 {
+        for q in 0..self.num_qubits() as u32 {
             for (is_z, image) in [
                 (false, self.output_frame.x(q)),
                 (true, self.output_frame.z(q)),
@@ -822,7 +833,7 @@ impl Optimizer<'_> {
     ) -> Option<(std::ops::Range<usize>, Vec<Rot>)> {
         let variants = (start..a)
             .flat_map(|s| (b + 1..=c).rev().map(move |e| (s, e)))
-            .take(1 + self.options.candidates);
+            .take(self.options.candidates.saturating_add(1));
         // Certificates depend only on A (for A,B) or only on C (for B,C), so
         // each is computed at most once across the variants.
         let mut ab: Vec<Option<bool>> = vec![None; a - start];

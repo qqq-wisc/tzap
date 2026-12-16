@@ -29,21 +29,41 @@ impl Input {
         Self::select(source, false)
     }
 
-    fn select(source: &str, preserve_registers: bool) -> Self {
+    fn select(source: &str, writing_qasm: bool) -> Self {
         if qasm3::is_qasm3(source) {
-            Self::Program(Version::Three)
-        } else if preserve_registers && qasm::needs_classical_layout(source) {
-            Self::Program(Version::Two)
-        } else {
-            match qasm::parse(source) {
-                Ok(c) => Self::Flat(c),
-                Err(_) => Self::Program(Version::Two),
-            }
+            return Self::Program(Version::Three);
+        }
+        match qasm::parse(source) {
+            Ok(c) if !writing_qasm || !qasm::needs_source_names(&c) => Self::Flat(c),
+            _ => Self::Program(Version::Two),
         }
     }
 }
 
 impl Version {
+    /// Distinct executable statement names in a serialized program. Unlike
+    /// native metrics, this preserves aliases, custom calls and modifiers.
+    pub fn statement_names(self, source: &str) -> Result<Vec<String>, String> {
+        use crate::circuit::GateKind;
+        let mut names = std::collections::BTreeSet::new();
+        match self {
+            Self::Two => qasm::statement_names(source, &mut names)?,
+            Self::Three => qasm3::statement_names(source, &mut names)?,
+        }
+        let mut names: Vec<_> = names.into_iter().collect();
+        // Retain the same ordering as the flat writer for standard operations.
+        names.sort_by_key(|name| {
+            let kind = match name.as_str() {
+                "u1" => Some(GateKind::P),
+                "cu1" => Some(GateKind::Cp),
+                "CX" => Some(GateKind::Cx),
+                other => GateKind::parse(other),
+            };
+            kind.map_or(usize::MAX, |kind| kind as usize)
+        });
+        Ok(names)
+    }
+
     pub fn number(self) -> u8 {
         match self {
             Self::Two => 2,
@@ -55,15 +75,40 @@ impl Version {
         source: &'a str,
         dirs: &[PathBuf],
     ) -> Result<Cow<'a, str>, String> {
-        match self {
-            Self::Two => qasm::resolve_includes(source, dirs),
-            Self::Three => qasm3::resolve_includes(source, dirs),
-        }
+        self.resolve_includes_with(source, dirs, |_| {})
     }
+
+    /// Resolve includes and visit each loaded file's canonical path, including nested imports.
+    pub fn resolve_includes_with<'a>(
+        self,
+        source: &'a str,
+        dirs: &[PathBuf],
+        mut on_file: impl FnMut(&std::path::Path),
+    ) -> Result<Cow<'a, str>, String> {
+        qasm3::imports::resolve(source, dirs, self, &mut on_file)
+    }
+
     pub fn parse(self, source: &str, inline: bool) -> Result<Program<'_>, String> {
         match self {
             Self::Two => qasm::parse_program(source),
             Self::Three => qasm3::parse_with_options(source, inline),
+        }
+    }
+
+    /// Bind the same regions that the requested pipeline will optimize, so
+    /// callers can inspect their gate counts before selecting parallelism.
+    pub fn parse_for_optimization<'a>(
+        self,
+        source: &'a str,
+        inline: bool,
+        options: &Options,
+    ) -> Result<Program<'a>, String> {
+        if !options.converts_to_clifford_t() {
+            return self.parse(source, inline);
+        }
+        match self {
+            Self::Two => qasm::parse_program_mode(source, true),
+            Self::Three => qasm3::parse_mode(source, inline, true),
         }
     }
 }
@@ -79,7 +124,7 @@ pub(crate) struct Region {
     pub(crate) readouts: Vec<Readout>,
     pub(crate) legacy: Option<crate::qasm::Emission>,
     pub(crate) force: bool,
-    pub(crate) angle_widths: std::collections::HashMap<String, u32>,
+    pub(crate) angle_widths: std::collections::HashMap<String, Option<u32>>,
     pub(crate) circuit: Circuit,
     pub(crate) names: Vec<String>,
     pub(crate) spans: Vec<Range<usize>>,
@@ -96,6 +141,7 @@ pub struct Program<'a> {
     pub(crate) source: &'a str,
     pub(crate) regions: Vec<Region>,
     pub(crate) num_qubits: usize,
+    pub(crate) registers: Option<std::sync::Arc<crate::registers::RegisterLayout>>,
     pub(crate) unresolved_widths: bool,
     pub(crate) fixed: Metrics,
     pub(crate) fixed_set: GateSet,
@@ -123,6 +169,7 @@ impl<'a> Program<'a> {
             source,
             regions: vec![],
             num_qubits: 0,
+            registers: None,
             unresolved_widths: false,
             fixed: Metrics::default(),
             fixed_set: GateSet::EMPTY,
@@ -136,10 +183,21 @@ impl<'a> Program<'a> {
         }
     }
 
-    /// Diagnostics for definitions that would override internal gates.
+    /// Global declarations for OpenQASM 2. OpenQASM 3 may have nested
+    /// scopes, hardware operands and dynamic widths, with no single layout.
+    pub fn register_layout(&self) -> Option<&crate::registers::RegisterLayout> {
+        self.registers.as_deref()
+    }
+
+    /// Non-fatal diagnostics produced while parsing the program.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
+    /// OpenQASM dialect used to parse this program.
+    pub fn version(&self) -> Version {
+        self.version
+    }
+
     pub fn source(&self) -> &str {
         self.source
     }
@@ -176,14 +234,13 @@ impl<'a> Program<'a> {
         // A normal parse may leave custom calls or opaque gates in the source.
         // Rebind those calls for strict output, even for a library caller that
         // only decided on a target after inspecting the parsed program.
-        let strict;
-        let program = if target.is_some() {
-            strict = match self.version {
-                Version::Two => qasm::parse_program_mode(self.source, true),
-                Version::Three => qasm3::parse_mode(self.source, self.inline, true),
-            }
-            .map_err(optimize::Error::Conversion)?;
-            &strict
+        let rebound;
+        let program = if target.is_some() != self.strict {
+            rebound = self
+                .version
+                .parse_for_optimization(self.source, self.inline, options)
+                .map_err(optimize::Error::Conversion)?;
+            &rebound
         } else {
             self
         };
@@ -232,12 +289,58 @@ impl<'a> Program<'a> {
         &self,
         mut rewrite: impl FnMut(&Circuit) -> Result<Circuit, String>,
     ) -> Result<Output, String> {
+        // External backends do not promise to expand custom definitions.
+        if self.strict {
+            return self
+                .version
+                .parse(self.source, self.inline)?
+                .rewrite_regions(rewrite);
+        }
         let mut result = self.transform(
             |region| {
                 let c = &region.circuit;
                 let out = rewrite(c)?;
-                if out.num_qubits != c.num_qubits
-                    || out.num_cbits != c.num_cbits
+                for gate in out.gates() {
+                    if let Some(angle) = gate.angle().filter(|a| a.has_symbols()) {
+                        // A modular angle can differ by 2pi from its real
+                        // representative. Control makes that phase observable.
+                        if !matches!(
+                            gate,
+                            Gate::rx(..) | Gate::ry(..) | Gate::rz(..) | Gate::p(..)
+                        ) {
+                            return Err("controlled symbolic rotation returned by backend".into());
+                        }
+                        if !angle.symbols_satisfy(&|name| region.angle_widths.contains_key(name)) {
+                            return Err("unbound symbolic angle returned by backend".into());
+                        }
+                    }
+                }
+                // A custom call is printed by name. Only reuse definitions
+                // whose binding is known in this exact lexical region.
+                if out.gates().iter().any(|g| matches!(g, Gate::Custom(_))) {
+                    let local: std::collections::HashMap<_, _> = c
+                        .gates()
+                        .iter()
+                        .filter_map(|g| {
+                            if let Gate::Custom(call) = g {
+                                Some((call.name(), &call.definition))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    for g in out.gates() {
+                        if let Gate::Custom(call) = g
+                            && local.get(call.name()).copied() != Some(&call.definition)
+                        {
+                            return Err(format!(
+                                "unbound or conflicting custom gate '{}' returned by backend",
+                                call.name()
+                            ));
+                        }
+                    }
+                }
+                if out.register_layout() != c.register_layout()
                     || out
                         .gates()
                         .iter()
@@ -250,7 +353,7 @@ impl<'a> Program<'a> {
                         matches!(g, Gate::reset(_))
                             || crate::circuit::qubits_of(g)
                                 .iter()
-                                .any(|&q| q as usize >= c.num_qubits)
+                                .any(|&q| q as usize >= c.num_qubits())
                     })
                 {
                     return Err(String::from("invalid region returned by backend"));
@@ -287,12 +390,17 @@ impl<'a> Program<'a> {
         };
         for r in &self.regions {
             write_edits(r.spans[0].start, &mut text, &mut cursor);
-            let (result, report) = rewrite(r)?;
+            let (mut result, report) = rewrite(r)?;
             accumulate(&mut input, &r.circuit);
+            let unchanged = !self.strict && !r.force && r.circuit.gates() == result.gates();
+            if !unchanged && r.legacy.is_some() {
+                qasm::Emission::prepare(&mut result);
+            }
             // Commit a rewrite only if every new statement can be expressed
             // with the names and numeric literals available in this scope.
             let checkpoint = text.len();
-            let result = if (!self.strict && !r.force && r.circuit.gates() == result.gates())
+            let original_cursor = cursor;
+            let result = if unchanged
                 || r.replace(self.source, &mut cursor, &result, &mut text)
                     .is_some()
             {
@@ -308,8 +416,14 @@ impl<'a> Program<'a> {
                 text.truncate(checkpoint);
                 &r.circuit
             };
-            accumulate(&mut output, result);
-            gate_set = gate_set.union(result.gate_set());
+            // A builtin U can lower to several gates, then optimize back
+            // to exactly the same U. Keep both sides of that comparison in
+            // the same representation when the emitted region is identical.
+            let printed = &text[checkpoint..];
+            let same_text = !unchanged && printed == &self.source[original_cursor..cursor];
+            let emitted = if same_text { &r.circuit } else { result };
+            accumulate(&mut output, emitted);
+            gate_set = gate_set.union(emitted.gate_set());
         }
         write_edits(self.source.len(), &mut text, &mut cursor);
         text.push_str(&self.source[cursor..]);
@@ -454,7 +568,7 @@ impl Region {
                 out.push_str(indent)
             }
             if let Some(legacy) = &self.legacy {
-                legacy.emit(gate, &self.names, out, indent)?;
+                legacy.emit(gate, &self.names, out)?;
             } else {
                 self.emit_three(gate, out)?;
             }

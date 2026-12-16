@@ -179,11 +179,11 @@ let all = pair ++ ψ[0:2:2];
 x all; x ψ; h extra; h extra;
 ccz ψ[0],ψ[1],ψ[2]; ctrl @ ccz extra,ψ[0],ψ[1],ψ[2];";
     let out = cancel(src);
-    assert!(out.contains("gate ccz a,b,c { ctrl(2) @ z a,b,c; }"));
+    assert!(out.contains("gate ccz a,b,c { x c; x c; gphase(pi/3); }"));
     assert!(out.contains("if (b) {  }"));
     assert!(out.contains("let all = pair ++ ψ[0:2:2];"));
     assert!(!out.contains("x all;"));
-    assert!(out.contains("ctrl(2) @ z all[2],all[1],all[3]; ctrl @ ccz extra,ψ[0],ψ[1],ψ[2];"));
+    assert!(out.contains("ccz ψ[0],ψ[1],ψ[2]; ctrl @ ccz extra,ψ[0],ψ[1],ψ[2];"));
     let out = cancel("qubit[3] q; let rev = q[2:-1:0]; z rev; z q[1];");
     assert!(
         out.contains("z rev[0];") && out.contains("z rev[2];"),
@@ -206,7 +206,7 @@ c = measure q[0]; reset q[2]; gate local3 a { h a; t a; } local3 q[0];";
     assert_eq!(p.gate_set().iter().collect::<Vec<_>>(), GateKind::ALL);
     let region = p.regions().next().unwrap();
     assert_eq!(region.gates().len(), 26);
-    assert_eq!(region.num_cbits, 1);
+    assert_eq!(region.num_cbits(), 1);
     assert!(matches!(
         region.gates().last(),
         Some(Gate::measure { qubit: 0, cbit: 0 })
@@ -344,7 +344,7 @@ fn no_library_or_physical_renumbering_is_introduced() {
     let src = "OPENQASM 3.1; U(0,0,pi/4) $900000; U(0,0,pi/4) $900000;";
     let p = parse(src).unwrap();
     assert_eq!(p.num_qubits(), 1);
-    assert_eq!(p.regions().next().unwrap().num_qubits, 1);
+    assert_eq!(p.regions().next().unwrap().num_qubits(), 1);
     let out = p
         .optimize(&Options {
             level: Level::O1,
@@ -369,7 +369,7 @@ fn calibrated_custom_and_runtime_operations_cannot_be_reinterpreted() {
 }
 
 #[test]
-fn native_ccz_keeps_equivalent_definitions_and_warns_on_conflicts() {
+fn only_proven_ccz_definitions_get_native_semantics() {
     for body in [
         "h a; ccx c,b,a; h a;",
         "ctrl(2) @ z a,b,c;",
@@ -395,14 +395,8 @@ fn native_ccz_keeps_equivalent_definitions_and_warns_on_conflicts() {
     ] {
         let src = format!("{HEADER}gate ccz a,b,c {{ {body} }} qubit[3] q; ccz q[0],q[1],q[2];");
         let program = parse(&src).unwrap();
-        assert!(program.gate_set().contains(GateKind::Ccz));
-        assert!(program.warnings()[0].contains("ccz"));
-        assert!(
-            program
-                .optimize(&Options::default())
-                .unwrap()
-                .qasm
-                .contains("gate ccz a,b,c { ctrl(2) @ z a,b,c; }")
-        );
+        assert!(!program.gate_set().contains(GateKind::Ccz));
+        assert!(program.warnings().is_empty());
+        assert_eq!(program.optimize(&Options::default()).unwrap().qasm, src);
     }
 }

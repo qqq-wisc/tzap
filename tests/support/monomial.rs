@@ -119,19 +119,22 @@ fn diagonalize(gates: &[Gate]) -> Vec<Gate> {
                 Gate::h(e),
                 ..,
             ] = rest
+                && a == b
+                && b == c
+                && c == d
+                && d == e
             {
-                if a == b && b == c && c == d && d == e {
-                    out.push(Gate::rz(angle.clone(), *a));
-                    i += 5;
-                    continue;
-                }
+                out.push(Gate::rz(angle.clone(), *a));
+                i += 5;
+                continue;
             }
-            if let [Gate::h(a), Gate::rx(angle, b), Gate::h(c), ..] = rest {
-                if a == b && b == c {
-                    out.push(Gate::rz(angle.clone(), *a));
-                    i += 3;
-                    continue;
-                }
+            if let [Gate::h(a), Gate::rx(angle, b), Gate::h(c), ..] = rest
+                && a == b
+                && b == c
+            {
+                out.push(Gate::rz(angle.clone(), *a));
+                i += 3;
+                continue;
             }
             if let [a, b, ..] = rest {
                 let inverse = matches!((a,b), (Gate::h(q), Gate::h(r)) | (Gate::s(q), Gate::sdg(r)) | (Gate::sdg(q), Gate::s(r)) if q == r);
@@ -151,18 +154,18 @@ fn diagonalize(gates: &[Gate]) -> Vec<Gate> {
 }
 
 pub fn semantics(circuit: &Circuit) -> Vec<(usize, Phase)> {
-    assert_eq!(circuit.num_cbits, 0);
-    assert!(circuit.num_qubits <= 4);
+    assert_eq!(circuit.num_cbits(), 0);
+    assert!(circuit.num_qubits() <= 4);
     // Decode each phase once; the state interpreter only uses exact integers.
     let gates = diagonalize(circuit.gates());
     let phases: Vec<_> = gates.iter().map(phase).collect();
-    (0..1usize << circuit.num_qubits)
+    (0..1usize << circuit.num_qubits())
         .map(|input| {
             let mut bits = input;
             let mut accumulated = Phase::zero();
             for (gate, p) in gates.iter().zip(&phases) {
                 let bit = |q: u32| {
-                    assert!((q as usize) < circuit.num_qubits);
+                    assert!((q as usize) < circuit.num_qubits());
                     bits & (1 << q) != 0
                 };
                 if let Some((q, p)) = p {

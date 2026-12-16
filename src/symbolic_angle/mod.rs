@@ -283,11 +283,22 @@ pub(super) struct Metadata {
     bits: usize,
     sign: Sign,
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Node {
+    // Only populated for an exact, validated QASM input whose normalized
+    // expression would exceed reader limits. Never part of identity or math.
+    qasm_source: Option<Box<str>>,
     kind: NodeKind,
     hash: u64,
     meta: Metadata,
+}
+
+// Keep this integer comparison separate from the floating-point load.
+// With inlining LLVM can turn a sign-masked equality into an FP compare,
+// which treats subnormals as zero in a flush-to-zero host process.
+#[inline(never)]
+pub(crate) fn binary64_is_zero(bits: u64) -> bool {
+    bits << 1 == 0
 }
 
 impl Angle {
@@ -316,7 +327,7 @@ impl Angle {
         if !value.is_finite() {
             return Err(Error::NonFinite);
         }
-        Ok(if value == 0.0 {
+        Ok(if binary64_is_zero(value.to_bits()) {
             Self::ZERO
         } else {
             Self(Value::Dyadic(value.to_bits()))
@@ -492,6 +503,19 @@ impl Angle {
             _ => false,
         }
     }
+    pub(crate) fn retain_qasm_source(&mut self, source: &str) {
+        if let Value::Shared(node) = &mut self.0 {
+            Arc::make_mut(node).qasm_source = Some(source.into());
+        }
+    }
+
+    pub(crate) fn qasm_source(&self) -> Option<&str> {
+        match &self.0 {
+            Value::Shared(node) => node.qasm_source.as_deref(),
+            _ => None,
+        }
+    }
+
     pub fn expression_nodes(&self) -> usize {
         self.metadata().nodes
     }

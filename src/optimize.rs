@@ -412,6 +412,11 @@ impl Options {
     }
 
     pub(crate) fn conversion(&self) -> Result<Option<ToCliffordT>, Error> {
+        if self.passes.is_some()
+            && (self.decompose_rotations_enabled() || self.decompose_cz || self.decompose_ccx)
+        {
+            return Err(Error::Conversion("explicit passes conflict with selective decomposition flags. Include the decomposition passes in the pipeline instead".into()));
+        }
         if !self.converts_to_clifford_t() {
             if self.keep_ccx {
                 return Err(Error::Conversion(
@@ -465,7 +470,7 @@ impl Metrics {
     /// callable API; this just doesn't route through them.
     ///
     /// Gates are counted as [`qasm::serialize`] writes them (see
-    /// [`qasm::for_each_emitted`]), so input, baseline and output metrics all
+    /// [`qasm::for_each_emitted_in`]), so input, baseline and output metrics all
     /// describe OpenQASM 2 statements rather than tzap's native gate list.
     pub fn of(circuit: &Circuit) -> Metrics {
         let mut gates = 0;
@@ -474,36 +479,34 @@ impl Metrics {
         let mut rz = 0;
         // Depth, computed exactly as `pass::depth` does: a gate lands one layer
         // past the deepest layer already occupied by any of its operands.
-        let mut next_layer = vec![0usize; circuit.num_qubits];
+        let mut next_layer = vec![0usize; circuit.num_qubits()];
         let mut depth = 0;
-        for native in &circuit.gates {
-            qasm::for_each_emitted(native, |gate: &Gate| {
-                gates += 1;
-                match gate {
-                    Gate::cnot { .. }
-                    | Gate::cz { .. }
-                    | Gate::cy { .. }
-                    | Gate::ch { .. }
-                    | Gate::cp { .. }
-                    | Gate::crz { .. } => two_qubit += 1,
-                    _ => {}
-                }
-                let (gate_t, gate_rz) = crate::pass::rotation_counts(gate);
-                t += gate_t;
-                rz += gate_rz;
-                let (arity, operands) = qubit_operands(gate);
-                let layer = operands[..arity]
-                    .iter()
-                    .map(|&qubit| next_layer[qubit as usize])
-                    .max()
-                    .unwrap_or(0)
-                    + 1;
-                for &qubit in &operands[..arity] {
-                    next_layer[qubit as usize] = layer;
-                }
-                depth = depth.max(layer);
-            });
-        }
+        qasm::for_each_emitted_in(circuit, |gate: &Gate| {
+            gates += 1;
+            match gate {
+                Gate::cnot { .. }
+                | Gate::cz { .. }
+                | Gate::cy { .. }
+                | Gate::ch { .. }
+                | Gate::cp { .. }
+                | Gate::crz { .. } => two_qubit += 1,
+                _ => {}
+            }
+            let (gate_t, gate_rz) = crate::pass::rotation_counts(gate);
+            t += gate_t;
+            rz += gate_rz;
+            let (arity, operands) = qubit_operands(gate);
+            let layer = operands[..arity]
+                .iter()
+                .map(|&qubit| next_layer[qubit as usize])
+                .max()
+                .unwrap_or(0)
+                + 1;
+            for &qubit in &operands[..arity] {
+                next_layer[qubit as usize] = layer;
+            }
+            depth = depth.max(layer);
+        });
         Metrics {
             gates,
             two_qubit,
@@ -780,8 +783,9 @@ fn stitch(parent: &Circuit, chunks: &[Circuit]) -> Circuit {
     let mut out = parent.empty_like();
     for c in chunks {
         assert_eq!(
-            (parent.num_qubits, parent.num_cbits),
-            (c.num_qubits, c.num_cbits)
+            parent.register_layout(),
+            c.register_layout(),
+            "chunk register layout changed"
         );
         for g in &c.gates {
             out.apply(g.clone());
@@ -972,10 +976,10 @@ fn run_map_reduce(
     parallel: bool,
     num_chunks: usize,
     observer: &dyn Observer,
-    optimize: impl Fn(&Circuit, &dyn Observer) -> Result<Circuit, Error> + Sync + Send,
+    optimize: impl Fn(&Circuit, &dyn Observer, usize) -> Result<Circuit, Error> + Sync + Send,
 ) -> Result<Circuit, Error> {
     if !parallel {
-        return optimize(circuit, observer);
+        return optimize(circuit, observer, 0);
     }
     let chunks = chunk_circuit(circuit, num_chunks);
     let total = chunks.len();
@@ -999,12 +1003,14 @@ fn run_map_reduce(
     let numerical_counters = crate::angle_stats::current();
     let optimized: Vec<Result<Circuit, Error>> = chunks
         .par_iter()
-        .map(|chunk| {
+        .enumerate()
+        .map(|(i, chunk)| {
             let _numerical_scope = crate::angle_stats::Scope::install(numerical_counters.clone());
             // Walked only when someone is watching: two passes over the chunk
             // that a `Silent` run has no use for.
             let before = tracking.then(|| Metrics::of(chunk));
-            let result = optimize(chunk, &fixpoint)?;
+            // Chunks are contiguous and only the last may be shorter.
+            let result = optimize(chunk, &fixpoint, i * chunks[0].gates.len())?;
             if let Some(before) = before {
                 // Keep the totals, completion number, and callback in one
                 // critical section. Otherwise workers can report mixed
@@ -1032,6 +1038,7 @@ fn run_map_reduce(
 fn run_explicit_pass(
     circuit: &Circuit,
     name: PassName,
+    forbidden: GateSet,
     options: &Options,
     num_chunks: usize,
     observer: &dyn Observer,
@@ -1043,7 +1050,7 @@ fn run_explicit_pass(
                 options.parallel,
                 num_chunks,
                 observer,
-                |chunk, _| {
+                |chunk, _, _| {
                     let pass = $make;
                     Ok(Pass::run(&pass, chunk))
                 },
@@ -1060,11 +1067,11 @@ fn run_explicit_pass(
             options.parallel,
             num_chunks,
             observer,
-            |chunk, _| {
+            |chunk, _, offset| {
                 DecomposeRotations {
                     epsilon: options.rz_epsilon,
                 }
-                .try_run(chunk)
+                .try_run_at(chunk, offset)
                 .map_err(Error::Synthesis)
             },
         ),
@@ -1075,7 +1082,10 @@ fn run_explicit_pass(
         PassName::PhaseFoldPauli => map_pass!(PhaseFoldPauli),
         PassName::CnotMin => map_pass!(CnotMin::default()),
         PassName::SuperOpt => {
-            let basis = options.superopt_gates.effective(circuit.gate_set());
+            let basis = options
+                .superopt_gates
+                .effective(circuit.gate_set())
+                .difference(forbidden);
             if basis.is_empty() {
                 return Ok(circuit.clone());
             }
@@ -1087,7 +1097,7 @@ fn run_explicit_pass(
                 options.parallel,
                 num_chunks,
                 observer,
-                |chunk, chunk_observer| {
+                |chunk, chunk_observer, _| {
                     let pass = initialize_superopt(options, Level::O1, basis, chunk_observer)?;
                     Ok(Pass::run(&pass, chunk))
                 },
@@ -1111,25 +1121,28 @@ fn run_explicit_sweep(
     if !options.parallel {
         observer.progress_update(round, &current, baseline);
     }
-    // Conversion in a previous fixpoint round still constrains SuperOpt
-    // before this round reaches the named conversion pass again.
-    let mut after_conversion = (round.is_some_and(|r| r > 1)
-        && names.contains(&PassName::ToCliffordT))
-    .then(|| target_options(options));
+    // A later SuperOpt must respect earlier lowering requests, including
+    // requests made in a previous sweep of the same fixpoint pipeline.
+    let restrict = |set: GateSet, pass: PassName| match pass {
+        PassName::DecomposeCz => set.union(GateSet::singleton(GateKind::Cz)),
+        PassName::DecomposeToffoli => {
+            set.union(GateSet::from_kinds([GateKind::Ccx, GateKind::Ccz]))
+        }
+        PassName::ToCliffordT => {
+            set.union(SUPPORTED_GATE_SET.difference(options.clifford_t_target().basis()))
+        }
+        _ => set,
+    };
+    let mut forbidden = GateSet::EMPTY;
+    if round.is_some_and(|r| r > 1) {
+        forbidden = names.iter().copied().fold(forbidden, restrict);
+    }
     for &name in names {
         // Timed here, around the pass alone, so `--json` reports each pass's
         // own time apart from parsing, metrics and output.
         let start = Instant::now();
-        let next = run_explicit_pass(
-            &current,
-            name,
-            after_conversion.as_ref().unwrap_or(options),
-            num_chunks,
-            observer,
-        )?;
-        if name == PassName::ToCliffordT {
-            after_conversion = Some(target_options(options));
-        }
+        let next = run_explicit_pass(&current, name, forbidden, options, num_chunks, observer)?;
+        forbidden = restrict(forbidden, name);
         observer.pass_done(name.label(), &current, &next, start.elapsed());
         current = next;
         if !options.parallel {
@@ -1269,7 +1282,7 @@ fn run_optimization_stage(
                 options.parallel,
                 num_chunks,
                 observer,
-                |chunk, chunk_observer| optimize_default(chunk, options, basis, chunk_observer),
+                |chunk, chunk_observer, _| optimize_default(chunk, options, basis, chunk_observer),
             )
         }
     }
@@ -1380,6 +1393,7 @@ pub fn optimize_with(
     observer: &dyn Observer,
 ) -> Result<(Circuit, Report), Error> {
     let conversion = options.conversion()?;
+    circuit.validate_operands().map_err(Error::Conversion)?;
     let counters = std::sync::Arc::new(crate::angle_stats::Counters::default());
     let _scope = crate::angle_stats::Scope::install(Some(counters.clone()));
     let input = Metrics::of(circuit);
@@ -1528,13 +1542,74 @@ pub fn optimize_with(
         )?;
     }
 
+    // Removing an intervening rotation can let symbolic terms cancel in
+    // the post pass, leaving a newly numeric angle. Synthesize it once
+    // without another optimization sweep that could expose more terms.
+    if options.decompose_rotations_enabled()
+        && result
+            .gates()
+            .iter()
+            .any(|gate| gate.angle().is_some_and(|angle| !angle.has_symbols()))
+    {
+        observer.stage_start(StageKind::DecomposeRotations);
+        let start = Instant::now();
+        let pass = DecomposeRotations {
+            epsilon: options.rz_epsilon,
+        };
+        let lowered = pass.try_run(&result).map_err(Error::Synthesis)?;
+        observer.pass_done(pass.name(), &result, &lowered, start.elapsed());
+        result = lowered;
+    }
     finish(result, forbidden)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_passes_reject_selective_decomposition_flags() {
+        for flag in 0..4 {
+            let opts = Options {
+                passes: Some(vec![PassName::CancelGates]),
+                decompose_rotations: flag == 0,
+                decompose_rz: flag == 1,
+                decompose_cz: flag == 2,
+                decompose_ccx: flag == 3,
+                ..Default::default()
+            };
+            assert!(optimize(&Circuit::new(1), &opts).is_err());
+            assert!(
+                crate::qasm::parse_program("qreg q[1];")
+                    .unwrap()
+                    .optimize(&opts)
+                    .is_err()
+            );
+        }
+    }
     use crate::qasm;
+
+    #[test]
+    fn numeric_angles_exposed_by_post_synthesis_cancellation_are_lowered() {
+        let mut ctx = crate::angle::AngleContext::default();
+        let a = ctx.symbol("a").unwrap();
+        let offset = ctx.rational(1, 8).unwrap();
+        let b = ctx.sub(&offset, &a).unwrap();
+        let tiny = ctx.rational(1, 10_000_000_000_000).unwrap();
+        let input = Circuit::new(1).replacing_gates(vec![
+            Gate::rz(a, 0),
+            Gate::rx(tiny, 0),
+            Gate::rz(b, 0),
+        ]);
+        let opts = Options {
+            level: Level::O1,
+            decompose_rotations: true,
+            ..Default::default()
+        };
+        let (output, report) = optimize(&input, &opts).unwrap();
+        assert!(output.gate_set().is_subset(BASE_GATE_SET));
+        assert_eq!(report.numerical.certified_syntheses, 2);
+    }
 
     #[test]
     fn checked_pauli_can_emit_rz_from_other_rotation_axes() {
@@ -1692,13 +1767,14 @@ mod tests {
         c.apply(Gate::measure { qubit: 0, cbit: 0 });
 
         let cancel = CancelGates;
-        let par = run_map_reduce(&c, true, 4, &Silent, |chunk, obs| {
+        let par = run_map_reduce(&c, true, 4, &Silent, |chunk, obs, _| {
             Ok(run_pipeline(chunk, &[&cancel], obs))
         })
         .expect("no SuperOpt pass, so nothing can fail");
 
         assert_eq!(
-            par.num_cbits, 1,
+            par.num_cbits(),
+            1,
             "parallel reconstruction must preserve num_cbits"
         );
 
@@ -1718,7 +1794,7 @@ mod tests {
     #[test]
     fn parallel_mode_handles_empty_circuit() {
         let empty = Circuit::new(1);
-        let out = run_map_reduce(&empty, true, 4, &Silent, |chunk, obs| {
+        let out = run_map_reduce(&empty, true, 4, &Silent, |chunk, obs, _| {
             Ok(run_pipeline(chunk, &[], obs))
         })
         .expect("no SuperOpt pass, so nothing can fail");
@@ -1740,7 +1816,7 @@ mod tests {
             circuit.apply(Gate::h(qubit));
         }
         let observer = FixpointObserver::default();
-        run_map_reduce(&circuit, true, 4, &observer, |chunk, chunk_observer| {
+        run_map_reduce(&circuit, true, 4, &observer, |chunk, chunk_observer, _| {
             let qubit = match chunk.gates[0] {
                 Gate::h(qubit) => qubit,
                 _ => unreachable!(),
@@ -1780,7 +1856,7 @@ mod tests {
         let c = Circuit::from_qasm(&qasm).unwrap();
         let cancel = CancelGates;
         let observer = LastChunk::default();
-        let out = run_map_reduce(&c, true, 4, &observer, |chunk, obs| {
+        let out = run_map_reduce(&c, true, 4, &observer, |chunk, obs, _| {
             Ok(run_pipeline(chunk, &[&cancel], obs))
         })
         .unwrap();
@@ -1822,7 +1898,11 @@ mod tests {
             .num_threads(4)
             .build()
             .unwrap()
-            .install(|| run_map_reduce(&circuit, true, 16, &observer, |chunk, _| Ok(chunk.clone())))
+            .install(|| {
+                run_map_reduce(&circuit, true, 16, &observer, |chunk, _, _| {
+                    Ok(chunk.clone())
+                })
+            })
             .unwrap();
 
         assert_eq!(
@@ -1878,7 +1958,7 @@ mod tests {
             ..Options::default()
         };
 
-        let out = run_map_reduce(&c, true, 4, &Silent, |chunk, obs| {
+        let out = run_map_reduce(&c, true, 4, &Silent, |chunk, obs, _| {
             optimize_default(chunk, &options, BASE_GATE_SET, obs)
         })
         .expect("the default SuperOpt MURM must build");

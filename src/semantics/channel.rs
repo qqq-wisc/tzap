@@ -265,10 +265,10 @@ pub(crate) fn circuit_channel(
     let mut splits = 0;
     let mut destinations = BTreeSet::new();
     for (index, gate) in circuit.gates.iter().enumerate() {
-        check_operands(circuit.num_qubits, gate, index)?;
+        check_operands(circuit.num_qubits(), gate, index)?;
         match gate {
             Gate::measure { cbit, .. } => {
-                if *cbit as usize >= circuit.num_cbits {
+                if *cbit as usize >= circuit.num_cbits() {
                     return Err(Error::InvalidOperand { index });
                 }
                 splits += 1;
@@ -290,8 +290,8 @@ pub(crate) fn circuit_channel(
         }
     }
     let dim = preflight(
-        circuit.num_qubits,
-        circuit.num_cbits,
+        circuit.num_qubits(),
+        circuit.num_cbits(),
         initial,
         Footprint {
             operations: circuit.gates.len(),
@@ -308,7 +308,7 @@ pub(crate) fn circuit_channel(
                 // Direct computational-basis projectors, independent of the
                 // PBC interpreter's Pauli-projector formula.
                 let mut operators = [Matrix::zero(dim), Matrix::zero(dim)];
-                let mask = 1 << (circuit.num_qubits - 1 - qubit as usize);
+                let mask = 1 << (circuit.num_qubits() - 1 - qubit as usize);
                 for col in 0..dim {
                     let bit = usize::from(col & mask != 0);
                     operators[bit].set(col, col, Scalar::integer(1));
@@ -317,7 +317,7 @@ pub(crate) fn circuit_channel(
             }
             Gate::reset(qubit) => {
                 let mut operators = [Matrix::zero(dim), Matrix::zero(dim)];
-                let mask = 1 << (circuit.num_qubits - 1 - qubit as usize);
+                let mask = 1 << (circuit.num_qubits() - 1 - qubit as usize);
                 for col in 0..dim {
                     let bit = usize::from(col & mask != 0);
                     operators[bit].set(col & !mask, col, Scalar::integer(1));
@@ -326,11 +326,11 @@ pub(crate) fn circuit_channel(
             }
             _ => apply(
                 &mut branches,
-                &gate_matrix(circuit.num_qubits, gate, index)?,
+                &gate_matrix(circuit.num_qubits(), gate, index)?,
             ),
         }
     }
-    Ok(finish(dim, circuit.num_cbits, branches))
+    Ok(finish(dim, circuit.num_cbits(), branches))
 }
 
 /// PBC semantics for rotations and measurements, followed by its output frame.

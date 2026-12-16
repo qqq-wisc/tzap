@@ -91,12 +91,12 @@ fn apply_unitary_to_state(
 fn reference_channel(
     circuit: &Circuit,
 ) -> std::collections::BTreeMap<Vec<bool>, Vec<OracleScalar>> {
-    let dim = 1 << circuit.num_qubits;
+    let dim = 1 << circuit.num_qubits();
     let mut initial = vec![OracleScalar::ZERO; dim];
     initial[0] = OracleScalar::ONE;
     let mut branches = vec![ChannelBranch {
         amplitudes: initial,
-        cbits: vec![false; circuit.num_cbits],
+        cbits: vec![false; circuit.num_cbits()],
     }];
 
     for gate in &circuit.gates {
@@ -104,7 +104,7 @@ fn reference_channel(
         for branch in branches {
             match gate {
                 Gate::measure { qubit, cbit } => {
-                    let bit = 1 << (circuit.num_qubits - 1 - *qubit as usize);
+                    let bit = 1 << (circuit.num_qubits() - 1 - *qubit as usize);
                     for outcome in [false, true] {
                         let mut measured = branch.clone();
                         measured.cbits[*cbit as usize] = outcome;
@@ -123,7 +123,7 @@ fn reference_channel(
                     }
                 }
                 Gate::reset(qubit) => {
-                    let bit = 1 << (circuit.num_qubits - 1 - *qubit as usize);
+                    let bit = 1 << (circuit.num_qubits() - 1 - *qubit as usize);
                     for outcome in [false, true] {
                         let mut reset = vec![OracleScalar::ZERO; dim];
                         for (basis, &amplitude) in branch.amplitudes.iter().enumerate() {
@@ -142,7 +142,7 @@ fn reference_channel(
                 _ => next.push(ChannelBranch {
                     amplitudes: apply_unitary_to_state(
                         gate,
-                        circuit.num_qubits,
+                        circuit.num_qubits(),
                         &branch.amplitudes,
                     ),
                     cbits: branch.cbits,
@@ -169,8 +169,8 @@ fn reference_channel(
 }
 
 fn assert_channels_equivalent(actual: &Circuit, expected: &Circuit) {
-    assert_eq!(actual.num_qubits, expected.num_qubits);
-    assert_eq!(actual.num_cbits, expected.num_cbits);
+    assert_eq!(actual.num_qubits(), expected.num_qubits());
+    assert_eq!(actual.num_cbits(), expected.num_cbits());
     let actual = reference_channel(actual);
     let expected = reference_channel(expected);
     assert_eq!(
@@ -1291,7 +1291,7 @@ fn coefficient_overflow_leaves_the_window_unchanged() {
     let result = SuperOpt::analyzer(1, circuit.gates.len())
         .run(&circuit)
         .unwrap();
-    assert_eq!(result.circuit.num_qubits, circuit.num_qubits);
+    assert_eq!(result.circuit.num_qubits(), circuit.num_qubits());
     assert_eq!(result.circuit.gates, circuit.gates);
     assert!(result.rewrites.is_empty());
     assert!(
@@ -1417,8 +1417,8 @@ fn pass_trait_optimizes_unitary_regions_in_mixed_circuit() {
 
     assert_eq!(optimized.gates.len(), 1);
     assert!(matches!(optimized.gates[0], Gate::measure { .. }));
-    assert_eq!(optimized.num_qubits, circuit.num_qubits);
-    assert_eq!(optimized.num_cbits, circuit.num_cbits);
+    assert_eq!(optimized.num_qubits(), circuit.num_qubits());
+    assert_eq!(optimized.num_cbits(), circuit.num_cbits());
     assert!(optimized.has_measurement());
 }
 
@@ -1591,7 +1591,7 @@ fn circuit_containing_only_measure_and_reset_is_unchanged() {
 
     let result = SuperOpt::analyzer(2, 8).run(&circuit).unwrap();
     assert_eq!(result.circuit.to_qasm(), circuit.to_qasm());
-    assert_eq!(result.circuit.num_cbits, 2);
+    assert_eq!(result.circuit.num_cbits(), 2);
     assert!(result.circuit.has_measurement());
     assert!(result.subcircuits.is_empty());
     assert!(result.rewrites.is_empty());

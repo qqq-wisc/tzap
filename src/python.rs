@@ -134,6 +134,7 @@ fn positive_bound(value: Option<usize>, name: &str) -> PyResult<Option<usize>> {
     superopt_window_gates = None,
     superopt_murm_entries = None,
     superopt_gates = "auto",
+    protected_output = None,
 ))]
 #[allow(clippy::too_many_arguments)]
 fn _optimize_qasm(
@@ -156,6 +157,7 @@ fn _optimize_qasm(
     superopt_window_gates: Option<usize>,
     superopt_murm_entries: Option<usize>,
     superopt_gates: &str,
+    protected_output: Option<&str>,
 ) -> PyResult<(String, RawReport)> {
     if !rz_epsilon.is_finite() || rz_epsilon <= 0.0 {
         return Err(PyValueError::new_err(
@@ -196,9 +198,22 @@ fn _optimize_qasm(
     let circuit = match crate::program::Input::classify(qasm) {
         crate::program::Input::Flat(c) => c,
         crate::program::Input::Program(version) => {
+            let mut conflict = None;
             let resolved = version
-                .resolve_includes(qasm, include_paths.as_deref().unwrap_or_default())
+                .resolve_includes_with(qasm, include_paths.as_deref().unwrap_or_default(), |path| {
+                    if protected_output
+                        .is_some_and(|name| crate::output_file::conflicts_with_library(name, path))
+                    {
+                        conflict = Some(path.to_owned());
+                    }
+                })
                 .map_err(QasmError::new_err)?;
+            if let Some(path) = conflict {
+                return Err(QasmError::new_err(format!(
+                    "output would overwrite included file '{}'",
+                    path.display()
+                )));
+            }
             let program = version
                 .parse(&resolved, inline_custom_gates)
                 .map_err(QasmError::new_err)?;
@@ -214,7 +229,7 @@ fn _optimize_qasm(
     let (optimized, report) = py
         .detach(|| optimize(&circuit, &options))
         .map_err(|error| OptimizationError::new_err(error.to_string()))?;
-    let output = optimized.to_qasm();
+    let output = crate::qasm::try_serialize(&optimized).map_err(OptimizationError::new_err)?;
     Ok((output, raw_report(report, false)))
 }
 
@@ -231,9 +246,21 @@ fn _sdk_qasm(qasm: &str) -> PyResult<String> {
     crate::qasm::serialize_sdk(&circuit).map_err(OptimizationError::new_err)
 }
 
+#[pyfunction]
+fn _write_output(path: &str, text: &str) -> PyResult<()> {
+    if crate::output_file::aliases_stream(std::path::Path::new(path), same_file::Handle::stderr()) {
+        return Err(PyValueError::new_err(
+            "output and diagnostic messages cannot share stderr",
+        ));
+    }
+    crate::output_file::write(path, text)?;
+    Ok(())
+}
+
 #[pymodule]
 #[pyo3(name = "_native")]
 fn python_module(module: &Bound<'_, PyModule>) -> PyResult<()> {
+    module.add_function(wrap_pyfunction!(_write_output, module)?)?;
     module.add_function(wrap_pyfunction!(_optimize_qasm, module)?)?;
     module.add_function(wrap_pyfunction!(_sdk_qasm, module)?)?;
     module.add_function(wrap_pyfunction!(_qasm_note, module)?)?;

@@ -466,8 +466,8 @@ mod exact_tests {
     const FLOAT_TOLERANCE: f64 = 2e-10;
 
     fn exact_matrix(circuit: &Circuit) -> UnitaryMatrix {
-        let support: Vec<Qubit> = (0..circuit.num_qubits as Qubit).collect();
-        let mut matrix = UnitaryMatrix::identity(circuit.num_qubits).unwrap();
+        let support: Vec<Qubit> = (0..circuit.num_qubits() as Qubit).collect();
+        let mut matrix = UnitaryMatrix::identity(circuit.num_qubits()).unwrap();
         for gate in &circuit.gates {
             matrix.apply_gate_left(gate, &support).unwrap();
             assert_normalized(&matrix);
@@ -493,7 +493,7 @@ mod exact_tests {
     fn assert_matches_floating_oracle(circuit: &Circuit) {
         let exact = exact_matrix(circuit);
         let floating = crate::unitary::circuit_unitary(circuit);
-        let dim = 1 << circuit.num_qubits;
+        let dim = 1 << circuit.num_qubits();
         for (row, floating_row) in floating.iter().enumerate().take(dim) {
             for (column, &expected) in floating_row.iter().enumerate().take(dim) {
                 let actual =
@@ -592,7 +592,7 @@ mod exact_tests {
                         ),
                         (Gate::ch { control, target }, ch_terms),
                     ] {
-                        let native = circuit(n, &[gate.clone()]);
+                        let native = circuit(n, std::slice::from_ref(&gate));
                         assert_exactly_equal(
                             &exact_matrix(&native),
                             &exact_matrix(&circuit(n, &terms)),
@@ -627,7 +627,7 @@ mod exact_tests {
                                 target: second,
                             },
                         ];
-                        let native = circuit(n, &[gate.clone()]);
+                        let native = circuit(n, std::slice::from_ref(&gate));
                         assert_exactly_equal(
                             &exact_matrix(&native),
                             &exact_matrix(&circuit(n, &terms)),

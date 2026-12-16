@@ -203,6 +203,31 @@ impl<'a> Scope<'a> {
         Ok(())
     }
 
+    pub fn check_operands(&self, call: &super::syntax::Call<'a>) -> Result<(), String> {
+        let mut args = Vec::with_capacity(call.operands.len());
+        let mut width = None;
+        for arg in &call.operands {
+            // Dynamic indices can be unresolved. Still check all other lanes.
+            if let Some(lanes) = self.resolve(arg, true)? {
+                if !self.is_scalar(arg)
+                    && width.replace(lanes.len()).is_some_and(|n| n != lanes.len())
+                {
+                    return Err("incompatible broadcast widths".into());
+                }
+                args.push(lanes);
+            }
+        }
+        for lane in 0..width.unwrap_or(1) {
+            let wire = |i: usize| args[i][if args[i].len() == 1 { 0 } else { lane }].0;
+            for i in 1..args.len() {
+                if (0..i).any(|j| wire(i) == wire(j)) {
+                    return Err("gate operands must be distinct".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn is_scalar(&self, op: &Operand<'_>) -> bool {
         match op.indices.first() {
             Some(index) => !index.contains([':', '{']),

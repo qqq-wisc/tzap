@@ -75,8 +75,8 @@ fn all_short_diagonal_failures_across_passes_levels_and_parallel_execution() {
     let numeric = std::f64::consts::FRAC_PI_2 + 5e-10;
     let mut input = Circuit::new(2);
     input = Circuit::from_gates(
-        input.num_qubits,
-        input.num_cbits,
+        input.num_qubits(),
+        input.num_cbits(),
         vec![
             Gate::cnot {
                 control: 0,
@@ -102,8 +102,8 @@ fn large_numeric_sums_are_preserved_for_each_single_qubit_axis() {
         ] {
             let mut input = Circuit::new(1);
             input = Circuit::from_gates(
-                input.num_qubits,
-                input.num_cbits,
+                input.num_qubits(),
+                input.num_cbits(),
                 values
                     .iter()
                     .map(|v| {
@@ -156,8 +156,8 @@ fn large_numeric_sums_are_preserved_for_each_single_qubit_axis() {
 fn decimal_chain_preserves_exact_sum_of_ten_thousand_accepted_values() {
     let mut input = Circuit::new(1);
     input = Circuit::from_gates(
-        input.num_qubits,
-        input.num_cbits,
+        input.num_qubits(),
+        input.num_cbits(),
         vec![Gate::rz_f64(0.0001, 0).unwrap(); 10_000],
     )
     .unwrap();
@@ -252,8 +252,8 @@ fn controlled_phases_use_literal_angles_before_decomposition() {
     // A later unsupported expression must discard an earlier successful synthesis.
     let unsupported = qasm::parse("qreg q[2]; crz(exp(2000)) q[0],q[1];").unwrap();
     tiny = Circuit::from_gates(
-        tiny.num_qubits,
-        tiny.num_cbits,
+        tiny.num_qubits(),
+        tiny.num_cbits(),
         vec![
             Gate::rz_f64(0.3, 0).unwrap(),
             unsupported.gates()[0].clone(),
@@ -374,8 +374,8 @@ fn every_native_rotation_has_a_certified_tight_epsilon_path() {
 fn synthesis_bounds_accumulate_outward_and_remain_per_run() {
     let mut input = Circuit::new(1);
     input = Circuit::from_gates(
-        input.num_qubits,
-        input.num_cbits,
+        input.num_qubits(),
+        input.num_cbits(),
         vec![Gate::rz_f64(0.3, 0).unwrap(); 100],
     )
     .unwrap();
@@ -490,8 +490,8 @@ fn certified_tiny_controlled_identity_is_counted_and_is_never_an_exact_fold() {
             assert!(report.numerical.certified_error_bound.unwrap() >= 1e-20);
         }
     }
-    // A named angle approximated by identity still consumes a synthesis bound.
-    let input = qasm::parse("qreg q[2]; crz(2*pi) q[0],q[1];").unwrap();
+    // A non-exact angle approximated by identity still consumes a synthesis bound.
+    let input = qasm::parse("qreg q[2]; crz(pi/4) q[0],q[1];").unwrap();
     let (output, report) = optimize(
         &input,
         &Options {
@@ -504,4 +504,22 @@ fn certified_tiny_controlled_identity_is_counted_and_is_never_an_exact_fold() {
     assert!(output.gates().is_empty());
     assert_eq!(report.numerical.certified_syntheses, 1);
     assert_eq!(report.numerical.uncertified_syntheses, 0);
+}
+
+#[test]
+fn a_loose_tolerance_preserves_the_exact_control_phase() {
+    let input = qasm::parse("qreg q[2]; crz(2*pi) q[0],q[1];").unwrap();
+    let (output, report) = optimize(
+        &input,
+        &Options {
+            passes: Some(vec![PassName::DecomposeRotations]),
+            rz_epsilon: 3.0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let expected = qasm::parse("qreg q[2]; z q[0];").unwrap();
+    assert!(equivalent(&semantics(&expected), &output));
+    assert_eq!(report.numerical.certified_syntheses, 0);
+    assert_eq!(report.numerical.certified_error_bound, Some(0.0));
 }

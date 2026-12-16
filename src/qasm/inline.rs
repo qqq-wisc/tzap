@@ -12,7 +12,14 @@ pub(super) enum Operand {
     Register { offset: usize, width: usize },
 }
 impl Operand {
-    fn at(self, lane: usize) -> u32 {
+    pub(super) fn width(self) -> usize {
+        match self {
+            Self::Indexed(_) => 1,
+            Self::Register { width, .. } => width,
+        }
+    }
+
+    pub(super) fn at(self, lane: usize) -> u32 {
         match self {
             Self::Indexed(q) => q,
             Self::Register { offset, .. } => (offset + lane) as u32,
@@ -51,19 +58,25 @@ fn distinct_operands(args: &[Operand], name: &str, line: usize) -> Result<(), St
 
 pub(super) fn operand(
     s: &str,
-    registers: &[(String, usize, usize)],
+    registers: &super::RegisterBuilder,
     line: usize,
     classical: bool,
 ) -> Result<Operand, String> {
     // Most large inputs have one register and canonical indexed operands.
     // Resolve those without searching twice for brackets or scanning a name.
-    if let [(name, offset, width)] = registers
-        && let Some(rest) = s.strip_prefix(name.as_str())
+    let space = if classical {
+        super::RegisterKind::Classical
+    } else {
+        super::RegisterKind::Quantum
+    };
+    if let [decl] = registers.layout().declarations()
+        && decl.kind() == space
+        && let Some(rest) = s.strip_prefix(decl.name())
         && let Some(index) = rest.strip_prefix('[').and_then(|r| r.strip_suffix(']'))
         && let Some(index) = nninteger(index)
-        && index < *width
+        && index < decl.size()
     {
-        return Ok(Operand::Indexed((offset + index) as u32));
+        return Ok(Operand::Indexed(index as u32));
     }
     let kind = if classical { "cbit" } else { "qubit" };
     let register_kind = if classical {
@@ -87,22 +100,20 @@ pub(super) fn operand(
     } else {
         (s, None)
     };
-    let (_, offset, width) = registers
-        .iter()
-        .find(|(n, _, _)| n == name)
+    let decl = registers
+        .get(name)
+        .filter(|d| d.kind() == space)
         .ok_or_else(|| format!("line {line}: unknown {register_kind} '{name}'"))?;
+    let (offset, width) = (decl.offset(), decl.size());
     if let Some(index) = index {
-        if index >= *width {
+        if index >= width {
             return Err(format!(
                 "line {line}: index {index} out of range for {register_kind} '{name}' (size {width})"
             ));
         }
         Ok(Operand::Indexed((offset + index) as u32))
     } else {
-        Ok(Operand::Register {
-            offset: *offset,
-            width: *width,
-        })
+        Ok(Operand::Register { offset, width })
     }
 }
 
@@ -112,6 +123,55 @@ pub(super) struct Budget {
     work: usize,
 }
 
+impl Budget {
+    fn checked(
+        &self,
+        cost: definitions::Cost,
+        lanes: usize,
+        limits: super::ParseLimits,
+        name: &str,
+        line: usize,
+    ) -> Result<Self, String> {
+        let count = cost
+            .gates
+            .checked_mul(lanes)
+            .and_then(|n| n.checked_add(self.gates))
+            .filter(|n| *n <= limits.expanded_gates)
+            .ok_or_else(|| format!("line {line}: '{name}' expanded gate limit exceeded"))?;
+        let work = cost
+            .work
+            .checked_mul(lanes)
+            .and_then(|n| n.checked_add(self.work))
+            .filter(|n| *n <= limits.expansion_work)
+            .ok_or_else(|| format!("line {line}: '{name}' expansion work limit exceeded"))?;
+        Ok(Self { gates: count, work })
+    }
+
+    fn reserve(&mut self, next: Self, gates: &mut Vec<Gate>, line: usize) -> Result<(), String> {
+        gates
+            .try_reserve(next.gates - self.gates)
+            .map_err(|e| format!("line {line}: cannot allocate gate expansion: {e}"))?;
+        *self = next;
+        Ok(())
+    }
+
+    pub(super) fn broadcast(
+        &mut self,
+        lanes: usize,
+        limits: super::ParseLimits,
+        name: &str,
+        line: usize,
+        gates: &mut Vec<Gate>,
+    ) -> Result<(), String> {
+        let cost = definitions::Cost {
+            gates: 1,
+            work: 1,
+            depth: 0,
+        };
+        self.reserve(self.checked(cost, lanes, limits, name, line)?, gates, line)
+    }
+}
+
 /// Avoid expression/descriptor machinery for ordinary indexed native gates.
 /// A name the program defined itself takes the general path.
 pub(super) fn native_indexed(
@@ -119,7 +179,7 @@ pub(super) fn native_indexed(
     rest: &str,
     line: usize,
     registry: &definitions::Registry,
-    registers: &[(String, usize, usize)],
+    registers: &super::RegisterBuilder,
     gates: &mut Vec<Gate>,
 ) -> Result<bool, String> {
     if registry.contains(name) {
@@ -149,7 +209,7 @@ pub(super) fn call(
     source: &str,
     line: usize,
     registry: &Registry,
-    registers: &[(String, usize, usize)],
+    registers: &super::RegisterBuilder,
     evaluation: Evaluation<'_>,
     budget: &mut Budget,
     gates: &mut Vec<Gate>,
@@ -191,19 +251,7 @@ pub(super) fn call(
             if cost.depth > limits.call_depth {
                 return Err(format!("line {line}: '{name}' call depth limit exceeded"));
             }
-            let count = cost
-                .gates
-                .checked_mul(lanes)
-                .and_then(|n| n.checked_add(budget.gates))
-                .filter(|n| *n <= limits.expanded_gates)
-                .ok_or_else(|| format!("line {line}: '{name}' expanded gate limit exceeded"))?;
-            let work = cost
-                .work
-                .checked_mul(lanes)
-                .and_then(|n| n.checked_add(budget.work))
-                .filter(|n| *n <= limits.expansion_work)
-                .ok_or_else(|| format!("line {line}: '{name}' expansion work limit exceeded"))?;
-            Some((count, work))
+            Some(budget.checked(cost, lanes, limits, name, line)?)
         } else {
             None
         };
@@ -215,17 +263,15 @@ pub(super) fn call(
     if registry.fenced(callee) {
         return Ok(false);
     }
-    if let Some((count, work)) = charged {
-        gates
-            .try_reserve(count - budget.gates)
-            .map_err(|e| format!("line {line}: cannot allocate gate expansion: {e}"))?;
-        budget.gates = count;
-        budget.work = work;
+    if let Some(next) = charged {
+        budget.reserve(next, gates, line)?;
     }
     for lane in 0..lanes {
         let qubits: Operands = args.iter().map(|a| a.at(lane)).collect();
         match callee {
-            Callable::Native(n) => n.emit(&parameters, &qubits, gates),
+            Callable::Native(n) => {
+                n.emit_with_euler_zeros(&parameters, &qubits, gates, !angles.program)
+            }
             Callable::Custom(id) => definitions::expand(
                 registry,
                 id,

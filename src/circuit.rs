@@ -1,6 +1,8 @@
 //! Circuit representation: gates, qubits, and display.
 
+use crate::registers::{RegisterError, RegisterLayout, RegisterSpec};
 use std::fmt;
+use std::sync::Arc;
 
 /// Index of a qubit within a [`Circuit`].
 pub type Qubit = u32;
@@ -476,8 +478,7 @@ impl PartialEq for Gate {
 /// with the actual circuit.
 #[derive(Clone, Debug)]
 pub struct Circuit {
-    pub num_qubits: usize,
-    pub num_cbits: usize,
+    layout: Arc<RegisterLayout>,
     /// Crate code mutates this directly and must preserve the invariant;
     /// callers outside the crate read it through [`Circuit::gates`].
     pub(crate) gates: Vec<Gate>,
@@ -496,6 +497,52 @@ impl fmt::Display for RepeatedOperand {
 
 impl std::error::Error for RepeatedOperand {}
 
+/// An invalid gate in a circuit, indexed from zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CircuitError {
+    RepeatedOperand {
+        gate: usize,
+    },
+    QuantumOperand {
+        gate: usize,
+        qubit: Qubit,
+        num_qubits: usize,
+    },
+    ClassicalOperand {
+        gate: usize,
+        cbit: CBit,
+        num_cbits: usize,
+    },
+}
+
+impl fmt::Display for CircuitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RepeatedOperand { gate } => {
+                write!(f, "gate {gate}: invalid circuit operand (repeated qubit)")
+            }
+            Self::QuantumOperand {
+                gate,
+                qubit,
+                num_qubits,
+            } => write!(
+                f,
+                "gate {gate}: invalid circuit operand (qubit {qubit} out of range for {num_qubits} qubits)"
+            ),
+            Self::ClassicalOperand {
+                gate,
+                cbit,
+                num_cbits,
+            } => write!(
+                f,
+                "gate {gate}: invalid circuit operand (classical bit {cbit} out of range for {num_cbits} bits)"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for CircuitError {}
+
 /// Whether a gate's qubit operands are pairwise distinct.
 fn has_distinct_operands(gate: &Gate) -> bool {
     let (n, qs) = qubit_operands(gate);
@@ -509,27 +556,76 @@ fn has_distinct_operands(gate: &Gate) -> bool {
 impl Circuit {
     /// An empty circuit over `num_qubits` qubits and no classical bits.
     pub fn new(num_qubits: usize) -> Self {
-        Circuit {
-            num_qubits,
-            num_cbits: 0,
-            gates: Vec::new(),
-        }
+        Self::with_cbits(num_qubits, 0)
     }
 
-    /// An empty circuit over `num_qubits` qubits and `num_cbits` classical
-    /// bits. Use this instead of [`Circuit::new`] when the circuit contains
-    /// `measure` gates.
+    /// An empty circuit with a conventional q register and an optional c register.
     pub fn with_cbits(num_qubits: usize, num_cbits: usize) -> Self {
-        Circuit {
-            num_qubits,
-            num_cbits,
+        Self::from_layout(RegisterLayout::from_counts(num_qubits, num_cbits))
+    }
+
+    /// Like [Self::new], checking the supported width.
+    pub fn try_new(num_qubits: usize) -> Result<Self, RegisterError> {
+        Self::try_with_cbits(num_qubits, 0)
+    }
+
+    /// Like [Self::with_cbits], checking both supported widths.
+    pub fn try_with_cbits(num_qubits: usize, num_cbits: usize) -> Result<Self, RegisterError> {
+        Ok(Self::from_layout(RegisterLayout::synthetic(
+            num_qubits, num_cbits,
+        )?))
+    }
+
+    /// An empty circuit over the given ordered declarations.
+    pub fn from_registers(
+        specs: impl IntoIterator<Item = RegisterSpec>,
+    ) -> Result<Self, RegisterError> {
+        Ok(Self::from_layout(RegisterLayout::from_specs(specs)?))
+    }
+
+    pub(crate) fn from_layout(layout: RegisterLayout) -> Self {
+        Self {
+            layout: Arc::new(layout),
             gates: Vec::new(),
         }
     }
 
-    pub(crate) fn empty_like(&self) -> Self {
-        Self::with_cbits(self.num_qubits, self.num_cbits)
+    /// Check all operands against an existing shared layout.
+    pub fn from_parts(layout: Arc<RegisterLayout>, gates: Vec<Gate>) -> Result<Self, CircuitError> {
+        let circuit = Self { layout, gates };
+        circuit.check_operands(0)?;
+        Ok(circuit)
     }
+
+    pub fn num_qubits(&self) -> usize {
+        self.layout.num_qubits()
+    }
+
+    pub fn num_cbits(&self) -> usize {
+        self.layout.num_cbits()
+    }
+
+    pub fn register_layout(&self) -> &RegisterLayout {
+        &self.layout
+    }
+
+    pub fn shared_layout(&self) -> Arc<RegisterLayout> {
+        Arc::clone(&self.layout)
+    }
+
+    /// Keep all declarations, including unused bits, and clear the operations.
+    pub fn empty_like(&self) -> Self {
+        Self {
+            layout: self.shared_layout(),
+            gates: Vec::new(),
+        }
+    }
+
+    /// Replace the operations, checking bounds and distinctness.
+    pub fn with_gates(&self, gates: Vec<Gate>) -> Result<Self, CircuitError> {
+        Self::from_parts(self.shared_layout(), gates)
+    }
+
     #[cfg(test)]
     pub(crate) fn replacing_gates(&self, gates: Vec<Gate>) -> Self {
         Self {
@@ -547,9 +643,8 @@ impl Circuit {
             return Err(RepeatedOperand(gate.clone()));
         }
         Ok(Self {
-            num_qubits,
-            num_cbits,
             gates,
+            ..Self::with_cbits(num_qubits, num_cbits)
         })
     }
 
@@ -571,6 +666,44 @@ impl Circuit {
             return Err(RepeatedOperand(gate));
         }
         self.gates.push(gate);
+        Ok(())
+    }
+
+    /// Check gate operand bounds and distinguish the gate's index in errors.
+    pub fn validate_operands(&self) -> Result<(), String> {
+        self.validate_operands_at(0)
+    }
+
+    pub(crate) fn validate_operands_at(&self, offset: usize) -> Result<(), String> {
+        self.check_operands(offset).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn check_operands(&self, offset: usize) -> Result<(), CircuitError> {
+        for (i, op) in self.gates.iter().enumerate() {
+            let gate = offset + i;
+            if !has_distinct_operands(op) {
+                return Err(CircuitError::RepeatedOperand { gate });
+            }
+            let (n, operands) = qubit_operands(op);
+            for &qubit in &operands[..n] {
+                if qubit as usize >= self.num_qubits() {
+                    return Err(CircuitError::QuantumOperand {
+                        gate,
+                        qubit,
+                        num_qubits: self.num_qubits(),
+                    });
+                }
+            }
+            if let Gate::measure { cbit, .. } = *op
+                && cbit as usize >= self.num_cbits()
+            {
+                return Err(CircuitError::ClassicalOperand {
+                    gate,
+                    cbit,
+                    num_cbits: self.num_cbits(),
+                });
+            }
+        }
         Ok(())
     }
 
@@ -608,8 +741,18 @@ impl Circuit {
     }
 
     /// Serialize to OpenQASM 2.0. See [`crate::qasm`] for the supported subset.
+    ///
+    /// # Panics
+    /// Panics if the circuit cannot be represented in standalone OpenQASM 2.
+    /// Use [crate::qasm::try_serialize] for fallible export, especially for
+    /// regions borrowed from an OpenQASM 3 program.
     pub fn to_qasm(&self) -> String {
         crate::qasm::serialize(self)
+    }
+
+    /// Serialize using named registers and return a structured error on failure.
+    pub fn try_to_qasm(&self) -> Result<String, crate::qasm::QasmWriteError> {
+        crate::qasm::try_serialize_named(self)
     }
 
     /// Parse from OpenQASM 2.0. See [`crate::qasm`] for the supported subset.
@@ -915,7 +1058,7 @@ impl fmt::Display for Circuit {
         writeln!(
             f,
             "Circuit ({} qubits, {} gates):",
-            self.num_qubits,
+            self.num_qubits(),
             self.gates.len()
         )?;
         for (i, gate) in self.gates.iter().enumerate() {
@@ -1057,8 +1200,16 @@ pub fn remap_gate(gate: &Gate, qubits: &[Qubit]) -> Gate {
 
 /// Build a compact circuit with qubits remapped to 0..n.
 pub fn remap_subcircuit(gates: &[Gate], qubits: &[Qubit]) -> Circuit {
-    let n = qubits.len();
-    let mut c = Circuit::new(n);
+    // Classical operands keep their original indices, including gaps.
+    let num_cbits = gates
+        .iter()
+        .filter_map(|g| match g {
+            Gate::measure { cbit, .. } => Some(*cbit as usize + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0);
+    let mut c = Circuit::with_cbits(qubits.len(), num_cbits);
     for g in gates {
         c.apply(remap_gate(g, qubits));
     }
@@ -1194,7 +1345,7 @@ mod tests {
             target: 1,
         });
         c.apply(Gate::h(2));
-        assert_eq!(c.num_qubits, 3);
+        assert_eq!(c.num_qubits(), 3);
         assert_eq!(c.gates.len(), 9);
         println!("{c}");
     }
@@ -1262,7 +1413,7 @@ mod tests {
             },
         ];
         let remapped = remap_subcircuit(&gates, &[2, 8]);
-        assert_eq!(remapped.num_qubits, 2);
+        assert_eq!(remapped.num_qubits(), 2);
         assert!(matches!(remapped.gates[0], Gate::t(1)));
         assert!(matches!(
             remapped.gates[1],
@@ -1323,8 +1474,8 @@ mod tests {
     #[test]
     fn with_cbits_default_fields() {
         let c = Circuit::with_cbits(2, 3);
-        assert_eq!(c.num_qubits, 2);
-        assert_eq!(c.num_cbits, 3);
+        assert_eq!(c.num_qubits(), 2);
+        assert_eq!(c.num_cbits(), 3);
         assert!(!c.has_measurement());
         assert!(!c.has_toffoli());
         assert!(!c.has_ccz());

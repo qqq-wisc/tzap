@@ -99,6 +99,18 @@ impl Native {
         }
     }
     pub fn emit(self, p: &[Angle], q: &[u32], gates: &mut Vec<Gate>) {
+        self.emit_with_euler_zeros(p, q, gates, true);
+    }
+    // The program writer spells single-qubit gates as U in the absence of
+    // qelib1.inc. Its padding zeros must not become new gates on every read.
+    // Flat circuits retain the original three-term Euler representation.
+    pub(super) fn emit_with_euler_zeros(
+        self,
+        p: &[Angle],
+        q: &[u32],
+        gates: &mut Vec<Gate>,
+        keep_zeros: bool,
+    ) {
         let gate = match self {
             Self::H => Gate::h(q[0]),
             Self::X => Gate::x(q[0]),
@@ -176,11 +188,15 @@ impl Native {
                 } else {
                     (p[0].clone(), p[1].clone(), p[2].clone())
                 };
-                gates.extend([
-                    Gate::rz(lambda, q[0]),
-                    Gate::ry(theta, q[0]),
-                    Gate::rz(phi, q[0]),
-                ]);
+                if keep_zeros || !lambda.is_zero() {
+                    gates.push(Gate::rz(lambda, q[0]));
+                }
+                if keep_zeros || !theta.is_zero() {
+                    gates.push(Gate::ry(theta, q[0]));
+                }
+                if keep_zeros || !phi.is_zero() {
+                    gates.push(Gate::rz(phi, q[0]));
+                }
                 return;
             }
         };
@@ -224,6 +240,9 @@ pub(super) struct Registry {
     pub library: bool,
     /// Every defined name. A definition shadows a definable native shortcut.
     names: HashMap<String, Callable>,
+    // A wrapper may already have bound an implicit native shortcut.
+    // A subsequent declaration would make that binding ambiguous on re-entry.
+    implicit: std::collections::HashSet<String>,
 }
 
 impl Registry {
@@ -233,33 +252,32 @@ impl Registry {
 
     // The original OpenQASM 2.0 qelib1.inc. In particular, extensions
     // like swap and sx can be defined by the input program itself.
-    fn reserved(&self, name: &str) -> bool {
-        self.library
-            && matches!(
-                name,
-                "u3" | "u2"
-                    | "u1"
-                    | "cx"
-                    | "id"
-                    | "x"
-                    | "y"
-                    | "z"
-                    | "h"
-                    | "s"
-                    | "sdg"
-                    | "t"
-                    | "tdg"
-                    | "rx"
-                    | "ry"
-                    | "rz"
-                    | "cz"
-                    | "cy"
-                    | "ch"
-                    | "ccx"
-                    | "crz"
-                    | "cu1"
-                    | "cu3"
-            )
+    pub(super) fn library_name(name: &str) -> bool {
+        matches!(
+            name,
+            "u3" | "u2"
+                | "u1"
+                | "cx"
+                | "id"
+                | "x"
+                | "y"
+                | "z"
+                | "h"
+                | "s"
+                | "sdg"
+                | "t"
+                | "tdg"
+                | "rx"
+                | "ry"
+                | "rz"
+                | "cz"
+                | "cy"
+                | "ch"
+                | "ccx"
+                | "crz"
+                | "cu1"
+                | "cu3"
+        )
     }
     pub fn import_library(
         &mut self,
@@ -273,19 +291,18 @@ impl Registry {
                 "cu3(theta,phi,lambda) c,t",
                 line,
                 None,
-                &[],
-                &[],
+                &super::RegisterBuilder::default(),
                 evaluation,
             )?;
-            self.library = true;
             if let Some(name) = self
                 .names
                 .keys()
-                .find(|n| n.as_str() != "cu3" && self.reserved(n))
+                .find(|n| n.as_str() != "cu3" && Self::library_name(n))
             {
                 return Err(format!("line {line}: conflicting gate name '{name}'"));
             }
         }
+        self.library = true;
         Ok(())
     }
 
@@ -324,8 +341,7 @@ impl Registry {
         header: &str,
         line: usize,
         mut scanner: Option<&mut Scanner<'_>>,
-        registers: &[(String, usize, usize)],
-        cregisters: &[(String, usize, usize)],
+        registers: &super::RegisterBuilder,
         evaluation: Evaluation<'_>,
     ) -> Result<(), String> {
         let Evaluation { limits, angles } = evaluation;
@@ -334,15 +350,14 @@ impl Registry {
             return Err(format!("line {line}: invalid gate name '{name}'"));
         }
         let native = Native::lookup(name);
-        if (if angles.program {
-            self.reserved(name)
-        } else {
-            native.is_some_and(|native| !native.definable())
-        }) || self.contains(name)
-            || registers
-                .iter()
-                .chain(cregisters)
-                .any(|(n, _, _)| n == name)
+        // A gate definition must never replace a standard operation, even
+        // if the include is implicit. An opaque declaration can still name
+        // a local operation in programs without qelib1.inc.
+        if ((scanner.is_some() || self.library) && Self::library_name(name))
+            || (!angles.program && native.is_some_and(|native| !native.definable()))
+            || self.contains(name)
+            || self.implicit.contains(name)
+            || registers.index(name).is_some()
         {
             return Err(format!(
                 "line {line}: duplicate or conflicting gate name '{name}'"
@@ -423,6 +438,9 @@ impl Registry {
                 ));
             }
             let callee = self.lookup(callee_name, statement.line)?;
+            if matches!(callee, Callable::Native(_)) && !self.contains(callee_name) {
+                self.implicit.insert(callee_name.to_owned());
+            }
             let expressions =
                 expressions(params, Some(&parameters), limits, statement.line, angles)?;
             let mut args = SmallVec::<[usize; 3]>::new();
@@ -705,7 +723,7 @@ pub(super) fn expand(
         };
         let q: Operands = call.qubits.iter().map(|i| frame.qubits[*i]).collect();
         match call.callee {
-            Callable::Native(n) => n.emit(&p, &q, gates),
+            Callable::Native(n) => n.emit_with_euler_zeros(&p, &q, gates, !angles.program),
             Callable::Custom(id) => stack.push(Frame {
                 definition: id,
                 parameters: p,

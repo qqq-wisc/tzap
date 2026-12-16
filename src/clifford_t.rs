@@ -61,6 +61,7 @@ impl ToCliffordT {
 
     pub fn try_run(&self, circuit: &Circuit) -> Result<Circuit, Error> {
         self.validate()?;
+        circuit.validate_operands().map_err(Error::Conversion)?;
         if circuit.gate_set().is_subset(self.allowed()) {
             return Ok(circuit.clone());
         }

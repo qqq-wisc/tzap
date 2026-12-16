@@ -46,6 +46,9 @@ impl Random {
         self.next() as usize % count
     }
     fn float(&mut self) -> f64 {
+        // Exercise a truncated decimal near a Clifford angle separately
+        // from the binary64 approximation of the exact quarter turns.
+        const TRUNCATED_HALF_PI: f64 = 1_570_796.0 / 1_000_000.0;
         const EDGES: &[f64] = &[
             0.0,
             -0.0,
@@ -67,8 +70,8 @@ impl Random {
             0.7,
             5e-7,
             -5e-7,
-            1.570796,
-            -1.570796,
+            TRUNCATED_HALF_PI,
+            -TRUNCATED_HALF_PI,
             std::f64::consts::PI / 4.0,
         ];
         match self.index(4) {
@@ -119,8 +122,8 @@ fn generate(seed: u64, case: usize) -> Circuit {
     // Mandatory adversarial prefixes force repeated failed merges rather than
     // relying on uniformly random exponent bits to create difficult sums.
     circuit = Circuit::from_gates(
-        circuit.num_qubits,
-        circuit.num_cbits,
+        circuit.num_qubits(),
+        circuit.num_cbits(),
         match case % 6 {
             0 => vec![numeric(1e16), numeric(1.0), numeric(-1e16)],
             1 => vec![numeric(1e308), numeric(1e308), numeric(-1e308)],
@@ -206,7 +209,7 @@ fn run_cases(seed: u64, start: usize, cases: usize) -> Coverage {
             let input = generate(seed, case);
             let expected = semantics(&input);
             let check = |output: &Circuit, context: &str| {
-                assert_eq!(output.num_qubits, input.num_qubits);
+                assert_eq!(output.num_qubits(), input.num_qubits());
                 assert!(
                     equivalent(&expected, output),
                     "seed={seed} case={case} profile={context}\ninput:\n{}\noutput:\n{}",
@@ -307,8 +310,8 @@ fn exact_oracle_detects_numeric_errors_and_ignores_only_global_phase() {
     assert!(!equivalent(&semantics(&quarter), &t));
     let mut global = Circuit::new(1);
     global = Circuit::from_gates(
-        global.num_qubits,
-        global.num_cbits,
+        global.num_qubits(),
+        global.num_cbits(),
         vec![
             Gate::x(0),
             Gate::rz_f64(0.3, 0).unwrap(),
