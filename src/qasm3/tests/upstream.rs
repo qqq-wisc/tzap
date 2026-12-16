@@ -69,7 +69,7 @@ fn check(root: &Path, v31: bool) {
         };
         let diagnostic = match path.file_name().unwrap().to_str().unwrap() {
             "arrays.qasm" => Some("duplicate declaration 'first_dimension'"),
-            "cphase.qasm" => Some("unknown operand 'q'"),
+            "cphase.qasm" => Some("declaration 'cphase' conflicts with a standard gate"),
             "msd.qasm" => Some("index 3 out of bounds for 'scratch'"),
             _ => None,
         };

@@ -756,7 +756,9 @@ def test_optimized_helper_preserves_implicit_caller_readout(keep_a):
 
         return circuit()
 
-    np.testing.assert_allclose(evaluate(optimize(helper, level="O1")), evaluate(helper))
+    # The implicit wire order is (a, b), so flipping b prepares |01⟩.
+    for fn in (helper, optimize(helper, level="O1")):
+        np.testing.assert_allclose(evaluate(fn), [0, 1, 0, 0], rtol=0, atol=1e-12)
 
 
 def test_trainable_float_selected_for_parameter_shift_is_rejected():

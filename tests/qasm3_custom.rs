@@ -112,6 +112,7 @@ fn builtins_only_and_native_redefinitions() {
         "gate CX a,b { x a; }",
         "gate u1(a) q { x q; }",
         "gate phase(a) q { x q; }",
+        "gate cphase(a) q,r { x q; }",
         "gate cu(a,b,c,d) q,r { x q; }",
     ] {
         for header in [HEADER, "OPENQASM 3.0;"] {
